@@ -14,6 +14,7 @@ import fcntl
 import json
 import os
 import tempfile
+import time
 from contextlib import contextmanager
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
@@ -108,14 +109,22 @@ def make_source(index: int, name: str, sink: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def make_stream(index: int, sink: str, format: str = DEFAULT_FORMAT,
+def make_stream(index: int, sink: Optional[str], format: str = DEFAULT_FORMAT,
                 rate: int = DEFAULT_RATE, channel_map: Optional[Iterable[str]] = None,
                 app_name: str = "mock-app", app_binary: str = "mock-app",
                 pid: Optional[int] = None, media_name: str = "mock-stream",
                 corked: bool = False, muted: bool = False,
                 volume_percent: Optional[float] = 100.0,
                 properties: Optional[Dict[str, str]] = None,
-                channelmix: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                channelmix: Optional[Dict[str, Any]] = None,
+                links_to: Optional[str] = None,
+                links_after_s: Optional[float] = None) -> Dict[str, Any]:
+    """A playback stream.
+
+    `sink=None` is a stream the server has not linked yet. It gets linked `links_after_s`
+    seconds from now (never, when None) to the sink `links_to` it asked for, or to whatever
+    is the default sink at that moment when it asked for none.
+    """
     positions = tuple(channel_map) if channel_map is not None else default_channel_map(2)
     props = {
         "application.name": app_name,
@@ -138,10 +147,15 @@ def make_stream(index: int, sink: str, format: str = DEFAULT_FORMAT,
         props[key] = str(value).lower() if isinstance(value, bool) else str(value)
     if pid is not None:
         props["application.process.id"] = str(pid)
+    if links_to:
+        props["target.object"] = links_to
     props.update(properties or {})
     return {
         "index": int(index),
         "sink": sink,
+        "links_to": links_to,
+        "links_at": None if sink is not None or links_after_s is None
+        else time.time() + links_after_s,
         "driver": "PipeWire",
         "sample_spec": sample_spec(format, rate, len(positions)),
         "channel_map": list(positions),
@@ -185,6 +199,15 @@ def read_state(path: Union[str, os.PathLike]) -> Dict[str, Any]:
         state = json.load(handle)
     if not isinstance(state, dict) or "sinks" not in state:
         raise ValueError("malformed mock pactl state: %r" % (path,))
+    # The session manager links a new stream a moment after it appears; every reader sees
+    # the state as of now.
+    for stream in state.get("sink_inputs", []):
+        due = stream.get("links_at")
+        if stream.get("sink") is None and due is not None and time.time() >= due:
+            target = stream.get("links_to") or default_sink_name(state)
+            if sink_named(state, target) is not None:
+                stream["sink"] = target
+                stream["links_at"] = None
     return state
 
 
@@ -252,14 +275,20 @@ def alloc_module_index(state: Dict[str, Any]) -> int:
 
 
 def find_sink(state: Dict[str, Any], reference: Union[int, str]) -> Optional[Dict[str, Any]]:
+    """A sink the way pactl resolves an argument: digits are an index, anything else a name."""
     if isinstance(reference, int) or (isinstance(reference, str) and reference.isdigit()):
         wanted = int(reference)
         for sink in state.get("sinks", []):
             if int(sink["index"]) == wanted:
                 return sink
         return None
+    return sink_named(state, reference)
+
+
+def sink_named(state: Dict[str, Any], name: Optional[str]) -> Optional[Dict[str, Any]]:
+    """A sink by its exact name, also when the name is made of digits."""
     for sink in state.get("sinks", []):
-        if sink["name"] == reference:
+        if sink["name"] == name:
             return sink
     return None
 
@@ -287,8 +316,8 @@ def find_module(state: Dict[str, Any], index: int) -> Optional[Dict[str, Any]]:
 
 def sink_name_of(state: Dict[str, Any], stream: Dict[str, Any]) -> str:
     ref = stream.get("sink")
-    sink = find_sink(state, ref) if ref is not None else None
-    return sink["name"] if sink is not None else (ref if isinstance(ref, str) else "")
+    # Streams are stored with the name of their sink; None is a stream not linked yet.
+    return ref if sink_named(state, ref) is not None else ""
 
 
 def default_sink_name(state: Dict[str, Any]) -> str:
@@ -297,7 +326,7 @@ def default_sink_name(state: Dict[str, Any]) -> str:
 
 def add_sink(state: Dict[str, Any], sink: Dict[str, Any],
              with_monitor: bool = True) -> Dict[str, Any]:
-    if find_sink(state, sink["name"]) is not None or find_sink(state, int(sink["index"])) is not None:
+    if sink_named(state, sink["name"]) is not None or find_sink(state, int(sink["index"])) is not None:
         raise ValueError("duplicate sink: %s" % sink["name"])
     state.setdefault("sinks", []).append(sink)
     if with_monitor and not find_source(state, sink["monitor_source"]):

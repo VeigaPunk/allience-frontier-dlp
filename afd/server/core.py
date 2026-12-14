@@ -40,6 +40,9 @@ _LISTEN_TAG = "afd.listen"
 # channel of a narrower stream on its own position and leaves the rest digital silence.
 _WIDE_LAYOUT = "7.1"
 _STEREO_MAP = ("front-left", "front-right")
+# How long a stream may stay without a sink before afd stops waiting for the server to link it.
+# PipeWire links a new stream within a few milliseconds.
+_LINK_TIMEOUT_S = 2.0
 
 
 def list_sinks() -> List[Sink]:
@@ -204,6 +207,37 @@ def _select(streams: Sequence[Stream], selectors: Sequence[str]) -> List[Stream]
     return sorted(found.values(), key=lambda stream: order[stream.index])
 
 
+def _linked(client: PulseClient, streams: Sequence[Stream]) -> List[Stream]:
+    """The same streams as the server lists them once each is connected to a sink.
+
+    A stream is listed a moment before the session manager links it. Until then it has no
+    sink (`sink_name` is ""): there is nothing to journal as its origin, and moving it would
+    lose where it was going. Streams that ended meanwhile are left out; one that stays
+    unlinked past the timeout is returned as it is.
+    """
+    if all(stream.sink_name for stream in streams):
+        return list(streams)
+    wanted = [stream.index for stream in streams]
+    deadline = time.monotonic() + _LINK_TIMEOUT_S
+    while True:
+        current = {stream.index: stream for stream in client.streams()}
+        found = [current[index] for index in wanted if index in current]
+        if all(stream.sink_name for stream in found) or time.monotonic() >= deadline:
+            return found
+        time.sleep(0.02)
+
+
+def _requested_sink(client: PulseClient, stream: Stream, capture_name: str) -> str:
+    """The existing sink a stream asked to play on when it was created, "" when none."""
+    target = stream.properties.get("target.object", "")
+    if not target:
+        return ""
+    for sink in client.sinks():
+        if sink.name != capture_name and target in (sink.name, sink.properties.get("object.serial")):
+            return sink.name
+    return ""
+
+
 def _is_listen_stream(stream: Stream) -> bool:
     return stream.app_name == _LISTEN_TAG or stream.properties.get("application.name") == _LISTEN_TAG
 
@@ -314,14 +348,23 @@ def _load(client: PulseClient, journal: Journal, name: str, args: Sequence[str])
     journal.save()
 
 
-def _move(client: PulseClient, journal: Journal, stream: Stream, capture_name: str) -> None:
+def _move(client: PulseClient, journal: Journal, stream: Stream, capture_name: str,
+          guessed_origin: Optional[str] = None) -> None:
+    """Journal where a stream came from, then move it.
+
+    `guessed_origin` is for a stream the server never linked to a sink: the sink it asked for
+    ("" when it asked for none), recorded as a guess so that restore says so.
+    """
     streams = journal.data.setdefault("streams", {})
     key = str(stream.index)
     if key not in streams:
-        streams[key] = {"origin": stream.sink_name}
+        if guessed_origin is None:
+            streams[key] = {"origin": stream.sink_name}
+        else:
+            streams[key] = {"origin": guessed_origin, "guessed": True}
     journal.data["pending"] = {
         "operation": "move-sink-input", "stream": stream.index,
-        "origin": stream.sink_name, "destination": capture_name,
+        "origin": streams[key].get("origin"), "destination": capture_name,
     }
     journal.save()
     client.move_stream(stream.index, capture_name)
@@ -391,6 +434,9 @@ class TapHandle:
         self._watch_stop = threading.Event()
         self._watch_process: Optional[subprocess.Popen] = None
         self._watch_thread: Optional[threading.Thread] = None
+        # Streams the server has not linked to a sink yet: index -> when to stop waiting.
+        self._unlinked: Dict[int, float] = {}
+        self._awaiting_links = False
 
     def streams(self) -> Tuple[Stream, ...]:
         with self._seen_lock:
@@ -477,9 +523,20 @@ class TapHandle:
         journal = self._journal
         if journal is None or self.sink_name is None:
             return
+        guessed_origin: Optional[str] = None
+        if not stream.sink_name:
+            # Callers wait for the server to link a stream first; this one never was.
+            guessed_origin = _requested_sink(self._client, stream, self.sink_name)
+            self._warn([
+                "%s was not connected to any output when afd took it, so the output it "
+                "belongs to is unknown: after the capture it is put on %s" % (
+                    _label(stream),
+                    "%s, the output it asked for" % guessed_origin if guessed_origin
+                    else "the default output")
+            ])
         switched = self._guard_upmix(stream, False)
         try:
-            _move(self._client, journal, stream, self.sink_name)
+            _move(self._client, journal, stream, self.sink_name, guessed_origin)
         except MissingDependency:
             # Not captured after all: it must not keep playing elsewhere without its upmix.
             if switched and pipewire.set_upmix(
@@ -492,11 +549,25 @@ class TapHandle:
 
     def _scan(self, take: bool) -> None:
         streams = self._client.streams()
+        # A stream that has just appeared has no sink until the server links it. Whether it
+        # is one to follow or one that will land on the tapped sink, that is decided by a
+        # later scan; the watcher keeps scanning while any such stream is waited for.
+        now = time.monotonic()
+        unlinked = {
+            stream.index: self._unlinked.get(stream.index, now + _LINK_TIMEOUT_S)
+            for stream in streams
+            if not stream.sink_name and not _is_listen_stream(stream)
+        }
+        waiting = {index for index, deadline in unlinked.items() if now < deadline}
+        if take:
+            # Kept past its deadline, so a stream that never links is waited for only once.
+            self._unlinked = unlinked
+            self._awaiting_links = bool(waiting)
         if take and self.mode == "isolate" and self._request.follow:
             for stream in _select(streams, self._request.selectors):
                 if self._watch_stop.is_set():
                     return
-                if stream.sink_name == self.sink_name:
+                if stream.sink_name == self.sink_name or stream.index in waiting:
                     continue
                 try:
                     self._capture(stream)
@@ -521,9 +592,13 @@ class TapHandle:
             descriptor = process.stdout.fileno()
             self._scan(True)
             while not self._watch_stop.is_set():
-                readable, _, _ = select.select([descriptor, self._wake_read], [], [], settle)
+                # The server reports a change when it links a stream; the short wait only
+                # bounds how long a stream that never gets linked is waited for.
+                timeout = 0.05 if self._awaiting_links else settle
+                readable, _, _ = select.select([descriptor, self._wake_read], [], [], timeout)
                 if not readable:
-                    settle = None
+                    if timeout == settle:
+                        settle = None
                     self._scan(True)
                     continue
                 if descriptor not in readable:
@@ -695,13 +770,27 @@ def _restore(client: PulseClient, journal: Journal) -> RestoreReport:
             continue
         saved = origins.get(str(stream.index), {})
         origin = str(saved.get("origin") or "") if isinstance(saved, dict) else ""
-        destination = origin if origin in sink_names and origin != capture_name else fallback
+        guessed = isinstance(saved, dict) and bool(saved.get("guessed"))
+        returns_home = origin in sink_names and origin != capture_name
+        destination = origin if returns_home else fallback
         if not destination:
             unresolved = True
             warnings.append("stream %d has no surviving sink to return to" % stream.index)
             continue
         if stream.sink_name == destination:
             continue
+        # A stream that does not go back to a sink it is known to have played on may now
+        # sound somewhere unexpected: never without saying so.
+        if guessed:
+            warnings.append(
+                "stream %d was not connected to any output when it was captured; it was put "
+                "on %s, %s" % (stream.index, destination,
+                               "the output it had asked for" if returns_home
+                               else "the default output"))
+        elif known and not returns_home:
+            warnings.append(
+                "stream %d came from %s, which no longer exists; it was put on %s"
+                % (stream.index, origin or "an unknown output", destination))
         destinations[stream.index] = destination
         try:
             with _restore_step(
@@ -920,6 +1009,13 @@ def open_tap(request: TapRequest) -> TapHandle:
                     "no playback stream matched %s; start playback or adjust --app"
                     % ", ".join(repr(selector) for selector in request.selectors)
                 )
+            # A stream that has just started has no sink yet; its origin is not known before.
+            matched = _linked(client, matched)
+            if not matched:
+                raise TargetNotFound(
+                    "the playback stream matching %s ended before it could be captured"
+                    % ", ".join(repr(selector) for selector in request.selectors)
+                )
             chosen = max(matched, key=lambda stream: (stream.spec.channels, stream.spec.rate))
             pulse_map = requested_map or chosen.channel_map
             natural_rate = chosen.spec.rate
@@ -983,9 +1079,14 @@ def open_tap(request: TapRequest) -> TapHandle:
             # left behind on the previous default.
             _set_default(client, journal, capture_name)
             # Listed only now: a stream that starts from here on is born on the capture sink.
+            # One that has just started may still be on its way there, or to a sink it asked
+            # for: which, is known once the server has linked it.
             to_capture = [
-                stream for stream in client.streams()
-                if stream.sink_name != capture_name and not _is_listen_stream(stream)
+                stream for stream in _linked(client, [
+                    stream for stream in client.streams()
+                    if stream.sink_name != capture_name and not _is_listen_stream(stream)
+                ])
+                if stream.sink_name != capture_name
             ]
         for stream in to_capture:
             try:
