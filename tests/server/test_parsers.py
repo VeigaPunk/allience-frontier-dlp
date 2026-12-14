@@ -61,12 +61,13 @@ class InfoParserTests(unittest.TestCase):
         expected = {
             "default_sink": DEFAULT_SINK,
             "server_name": "PulseAudio (on PipeWire 1.6.9)",
+            "default_rate": "48000",
         }
         self.assertEqual(parsers.parse_info_json(fixture("info.json")), expected)
         self.assertEqual(parsers.parse_info_text(fixture("info.txt")), expected)
 
     def test_missing_fields_are_empty_strings(self):
-        expected = {"default_sink": "", "server_name": ""}
+        expected = {"default_sink": "", "server_name": "", "default_rate": ""}
         self.assertEqual(parsers.parse_info_json("{}"), expected)
         self.assertEqual(parsers.parse_info_json(""), expected)
         self.assertEqual(parsers.parse_info_text("Host Name: plazir27\n"), expected)

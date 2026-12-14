@@ -1,13 +1,13 @@
 """Sink discovery, stream isolation and journaled audio-server restoration."""
 from __future__ import annotations
 
+import os
 import re
 import select
 import shlex
 import subprocess
 import threading
 import time
-import warnings as python_warnings
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
@@ -23,12 +23,23 @@ from afd.contracts import (
     TargetNotFound,
     capture_sink_name,
 )
-from afd.formats import SAMPLE_FORMATS, ff_to_pulse_map, layout_channels, pulse_map_to_ff
+from afd.formats import (
+    SAMPLE_FORMATS,
+    ff_to_pulse_map,
+    layout_channels,
+    layout_name,
+    pulse_map_to_ff,
+)
+from afd.server import pipewire
 from afd.server.client import PulseClient
 from afd.server.journal import Journal, TapLock, process_alive, self_identity
 
 _CAPTURE_FORMAT = "float32le"
 _LISTEN_TAG = "afd.listen"
+# Sink for a program whose shape is unknown when the sink is created: PipeWire places every
+# channel of a narrower stream on its own position and leaves the rest digital silence.
+_WIDE_LAYOUT = "7.1"
+_STEREO_MAP = ("front-left", "front-right")
 
 
 def list_sinks() -> List[Sink]:
@@ -78,20 +89,85 @@ def _shape(rate: int, pulse_map: Sequence[str]) -> _Shape:
     return _Shape(rate, channels, tuple(pulse_map))
 
 
-def _shape_for(request: TapRequest, sink: Sink) -> _Shape:
-    if request.layout is not None:
-        pulse_map = ff_to_pulse_map(layout_channels(request.layout))
-    else:
-        pulse_map = sink.channel_map
-    return _shape(request.rate or sink.spec.rate, pulse_map)
+def _graph_rates(client: PulseClient) -> Optional[pipewire.GraphRates]:
+    """Rates PipeWire's graph can run at; the pulse default rate when its tools are missing."""
+    rates = pipewire.graph_rates()
+    if rates is not None:
+        return rates
+    try:
+        default = int(client.info().get("default_rate") or 0)
+    except ValueError:
+        default = 0
+    return pipewire.GraphRates(default, frozenset((default,))) if default > 0 else None
 
 
-def _shape_for_stream(request: TapRequest, stream: Stream) -> _Shape:
-    if request.layout is not None:
-        pulse_map = ff_to_pulse_map(layout_channels(request.layout))
-    else:
-        pulse_map = stream.channel_map
-    return _shape(request.rate or stream.spec.rate, pulse_map)
+def _carried_rate(rate: int, graph: Optional[pipewire.GraphRates]) -> int:
+    """The rate a program of `rate` reaches a sink at.
+
+    PipeWire resamples a stream to the graph rate before it reaches any sink, whatever rate
+    the sink declares. A capture sink at the program's rate would then make the recorder
+    resample a second time, so the sink follows the graph instead.
+    """
+    if graph is None or rate in graph.allowed:
+        return rate
+    return graph.default
+
+
+def _label(stream: Stream) -> str:
+    name = stream.app_name or stream.app_binary or stream.media_name or "unnamed"
+    return "stream %d (%s)" % (stream.index, name)
+
+
+def _layout_text(channels: Sequence[str], channel_map: Sequence[str]) -> str:
+    return layout_name(channels) if channels else ",".join(channel_map)
+
+
+def _route_warnings(stream: Stream, shape: _Shape, on_pipewire: bool) -> List[str]:
+    """What the server does to a stream whose shape differs from the capture sink's."""
+    result: List[str] = []
+    label = _label(stream)
+    sink_layout = _layout_text(shape.channels, shape.channel_map)
+    if stream.channel_map != shape.channel_map:
+        own = shlex.quote(_layout_text(stream.channels, stream.channel_map))
+        if not stream.channels or not shape.channels:
+            result.append(
+                "%s has channels without standard positions (%s); the server maps them onto "
+                "the %s capture sink by its own rules"
+                % (label, ",".join(stream.channel_map), sink_layout)
+            )
+        elif not on_pipewire:
+            result.append(
+                "%s is %s but the capture sink is %s: PulseAudio remixes it. "
+                "Capture it with --layout %s" % (label, own, sink_layout, own)
+            )
+        elif stream.channel_map == ("mono",):
+            result.append(
+                "%s is mono: PipeWire plays it on both front channels of the %s capture sink, "
+                "so it is recorded as two identical channels. Capture it with --layout mono"
+                % (label, sink_layout)
+            )
+        else:
+            missing = [name for name in stream.channels if name not in shape.channels]
+            if missing:
+                result.append(
+                    "%s plays %s, which the %s capture sink does not have: PipeWire mixes "
+                    "them into its other channels. Capture it with --layout %s"
+                    % (label, ", ".join(missing), sink_layout, own)
+                )
+    if stream.spec.rate != shape.rate:
+        if on_pipewire:
+            result.append(
+                "%s plays at %d Hz but the capture runs at %d Hz: PipeWire resamples it. "
+                "PipeWire carries a stream unresampled only at a rate listed in "
+                "default.clock.allowed-rates" % (label, stream.spec.rate, shape.rate)
+            )
+        else:
+            result.append(
+                "%s plays at %d Hz but the capture sink runs at %d Hz: PulseAudio resamples "
+                "it. Capture it with --rate %d"
+                % (label, stream.spec.rate, shape.rate, stream.spec.rate)
+            )
+    return result
 
 
 def _select_sink(client: PulseClient, name: Optional[str]) -> Sink:
@@ -106,9 +182,10 @@ def _select_sink(client: PulseClient, name: Optional[str]) -> Sink:
 
 
 def _matching(client: PulseClient, selectors: Sequence[str]) -> List[Stream]:
-    if not selectors:
-        return []
-    streams = client.streams()
+    return _select(client.streams(), selectors) if selectors else []
+
+
+def _select(streams: Sequence[Stream], selectors: Sequence[str]) -> List[Stream]:
     found: Dict[int, Stream] = {}
     for selector in selectors:
         for stream in match_streams(streams, selector):
@@ -206,19 +283,14 @@ def _our_modules(
     ]
 
 
-def _null_arguments(capture_name: str, shape: _Shape, pipewire: bool) -> List[str]:
-    properties = "device.description=AFD_Capture"
-    if pipewire:
-        # These node properties request pass-through routing on PipeWire. Matching
-        # stream and sink maps is still what guarantees conversion-free capture.
-        properties += " channelmix.upmix=false channelmix.downmix=false"
+def _null_arguments(capture_name: str, shape: _Shape) -> List[str]:
     return [
         "sink_name=" + capture_name,
         "format=" + shape.format,
         "rate=%d" % shape.rate,
         "channels=%d" % len(shape.channel_map),
         "channel_map=" + ",".join(shape.channel_map),
-        "sink_properties=" + properties,
+        "sink_properties=device.description=AFD_Capture",
     ]
 
 
@@ -265,17 +337,15 @@ def _set_default(client: PulseClient, journal: Journal, capture_name: str) -> No
     journal.save()
 
 
-def _warn_volume(stream: Stream) -> Tuple[str, ...]:
+def _warn_volume(stream: Stream) -> List[str]:
     result: List[str] = []
     if stream.muted:
-        result.append("stream %d (%s) is muted; its monitor captures silence" % (
-            stream.index, stream.app_name or stream.app_binary or "unnamed stream"
-        ))
+        result.append("%s is muted; its monitor captures silence" % _label(stream))
     if stream.volume_percent is not None and abs(stream.volume_percent - 100.0) > 0.01:
-        result.append("stream %d (%s) volume is %.1f%%; the monitor includes this attenuation" % (
-            stream.index, stream.app_name or stream.app_binary or "unnamed stream", stream.volume_percent
+        result.append("%s volume is %.1f%%; the monitor includes this attenuation" % (
+            _label(stream), stream.volume_percent
         ))
-    return tuple(result)
+    return result
 
 
 class TapHandle:
@@ -284,6 +354,7 @@ class TapHandle:
     spec: SampleSpec
     channels: Tuple[str, ...]
     sink_name: Optional[str]
+    warnings: Tuple[str, ...]
 
     def __init__(
         self,
@@ -293,125 +364,200 @@ class TapHandle:
         source: str,
         shape: _Shape,
         sink_name: Optional[str],
+        watched: str,
         request: TapRequest,
+        on_pipewire: bool,
     ) -> None:
         self.mode = request.mode
         self.source = source
         self.spec = shape.spec
         self.channels = shape.channels
         self.sink_name = sink_name
-        self.warnings: Tuple[str, ...] = ()
+        self.warnings = ()
         self._client = client
         self._lock_file = lock
         self._journal = journal
         self._request = request
+        self._shape = shape
+        self._watched = watched        # the sink whose streams are the captured program
+        self._on_pipewire = on_pipewire
+        self._upmix_unknown = False
         self._seen: Dict[int, Stream] = {}
         self._seen_lock = threading.Lock()
-        self._closed = threading.Event()
         self._close_guard = threading.Lock()
         self._close_result: Optional[RestoreReport] = None
-        self._follow_stop = threading.Event()
-        self._follow_process: Optional[subprocess.Popen] = None
-        self._follow_thread: Optional[threading.Thread] = None
-        self._follow_warnings: List[str] = []
-
-    def _record(self, streams: Sequence[Stream]) -> None:
-        messages: List[str] = []
-        with self._seen_lock:
-            for stream in streams:
-                if stream.index not in self._seen:
-                    self._seen[stream.index] = stream
-                    messages.extend(_warn_volume(stream))
-        if messages:
-            self.warnings += tuple(messages)
-            for message in messages:
-                python_warnings.warn(message, RuntimeWarning, stacklevel=3)
+        self._watch_stop = threading.Event()
+        self._watch_process: Optional[subprocess.Popen] = None
+        self._watch_thread: Optional[threading.Thread] = None
 
     def streams(self) -> Tuple[Stream, ...]:
         with self._seen_lock:
             return tuple(self._seen.values())
 
-    def _follow(self) -> None:
-        process: Optional[subprocess.Popen] = None
+    def _warn(self, messages: Sequence[str]) -> None:
+        fresh = tuple(message for message in messages if message not in self.warnings)
+        if fresh:
+            self.warnings += fresh
 
-        def scan() -> bool:
-            try:
-                found = _matching(self._client, self._request.selectors)
-            except (MissingDependency, TargetNotFound) as exc:
-                self._follow_warnings.append(str(exc))
-                return True
-            fresh = [stream for stream in found if stream.sink_name == self.sink_name]
-            movable = [stream for stream in found if stream.sink_name != self.sink_name]
-            if self._journal is None:
-                return False
-            for stream in movable:
-                if self._follow_stop.is_set():
-                    return False
+    def _admit(self, streams: Sequence[Stream], landed: bool) -> None:
+        """Count streams as captured; `landed` ones were found playing into the capture sink."""
+        for stream in streams:
+            if stream.index in self._seen:
+                continue
+            self._warn(_warn_volume(stream))
+            # A monitored sink mixes as its owner set it up; only afd's own sink is judged.
+            if self._journal is not None:
+                self._warn(_route_warnings(stream, self._shape, self._on_pipewire))
+                if landed:
+                    self._guard_upmix(stream, True)
+            # Last, so a reader who sees the stream also sees what was found about it.
+            with self._seen_lock:
+                self._seen[stream.index] = stream
+
+    def _guard_upmix(self, stream: Stream, landed: bool) -> None:
+        """Stop PipeWire from widening a stream that has fewer channels than the capture sink.
+
+        The conversion runs inside the stream's node and follows that node's settings, so the
+        only switch is the stream's own. It is journaled and switched back by restore.
+        """
+        journal = self._journal
+        if not self._on_pipewire or journal is None:
+            return
+        if not set(self._shape.channel_map) - set(stream.channel_map):
+            return
+        label = _label(stream)
+        own = shlex.quote(_layout_text(stream.channels, stream.channel_map))
+        node = stream.properties.get("object.id", "")
+        settings = pipewire.upmix(node) if node else None
+        if settings is None:
+            if not self._upmix_unknown:
+                self._upmix_unknown = True
+                self._warn([
+                    "cannot read the PipeWire upmix setting of %s (pw-dump unavailable): if "
+                    "upmixing is configured (channelmix.upmix-method), streams narrower than "
+                    "the capture sink are recorded with synthesized channels. Install "
+                    "PipeWire's command-line tools or capture with --layout %s" % (label, own)
+                ])
+            return
+        if not settings.synthesizes:
+            return
+        journal.data.setdefault("upmix", {})[str(stream.index)] = {"node": node}
+        journal.data["pending"] = {
+            "operation": "disable-upmix", "stream": stream.index, "node": node,
+        }
+        journal.save()
+        switched = pipewire.set_upmix(node, False)
+        journal.data["pending"] = None
+        journal.save()
+        if not switched:
+            self._warn([
+                "%s is upmixed by PipeWire (channelmix.upmix-method=%s) and afd could not "
+                "switch that off: it is recorded with synthesized channels. Capture it with "
+                "--layout %s" % (label, settings.method, own)
+            ])
+        elif landed:
+            self._warn([
+                "%s started with PipeWire upmixing on (channelmix.upmix-method=%s): afd "
+                "switched it off, but the first moments of that stream were recorded with "
+                "synthesized channels" % (label, settings.method)
+            ])
+
+    def _capture(self, stream: Stream) -> None:
+        """Move a stream onto the capture sink, unmixed from its first sample there."""
+        if self._journal is None or self.sink_name is None:
+            return
+        self._guard_upmix(stream, False)
+        _move(self._client, self._journal, stream, self.sink_name)
+        self._admit((stream,), False)
+
+    def _scan(self, take: bool) -> None:
+        streams = self._client.streams()
+        if take and self.mode == "isolate" and self._request.follow:
+            for stream in _select(streams, self._request.selectors):
+                if self._watch_stop.is_set():
+                    return
+                if stream.sink_name == self.sink_name:
+                    continue
                 try:
-                    _move(self._client, self._journal, stream, self.sink_name or "")
-                    fresh.append(stream)
+                    self._capture(stream)
                 except MissingDependency as exc:
-                    self._follow_warnings.append("could not follow stream %d: %s" % (stream.index, exc))
-            self._record(fresh)
-            return True
+                    self._warn(["could not follow %s: %s" % (_label(stream), exc)])
+        self._admit(
+            [stream for stream in streams
+             if stream.sink_name == self._watched and not _is_listen_stream(stream)],
+            take,
+        )
 
+    def _watch(self, process: subprocess.Popen) -> None:
+        if process.stdout is None:
+            return
+        descriptor = process.stdout.fileno()
+        # `pactl subscribe` connects after it is spawned: one scan follows shortly after the
+        # first so a stream that appeared in between is not missed. After that, events only.
+        settle: Optional[float] = 0.3
         try:
-            process = self._client.subscribe()
-            self._follow_process = process
-            if process.stdout is None or not scan():
-                return
-            while not self._follow_stop.is_set():
-                line = process.stdout.readline()
-                if not line:
-                    if not self._follow_stop.is_set():
-                        self._follow_warnings.append("pactl subscribe ended; stream following stopped")
+            self._scan(True)
+            while not self._watch_stop.is_set():
+                readable, _, _ = select.select([descriptor], [], [], settle)
+                if not readable:
+                    settle = None
+                    self._scan(True)
+                    continue
+                chunk = os.read(descriptor, 65536)
+                if not chunk:
+                    if not self._watch_stop.is_set():
+                        self._warn(["pactl subscribe ended: streams that start from now on "
+                                    "are neither followed nor reported"])
                     return
-                if "sink-input" in line and not scan():
-                    return
-        except MissingDependency as exc:
-            if not self._follow_stop.is_set():
-                self._follow_warnings.append(str(exc))
-        finally:
-            self._follow_process = None
+                lines = chunk.decode("utf-8", "replace").splitlines()
+                if any("sink-input" in line and "'remove'" not in line for line in lines):
+                    self._scan(True)
+        except (AfdError, OSError, ValueError) as exc:
+            if not self._watch_stop.is_set():
+                self._warn(["stopped tracking playback streams: %s" % exc])
 
-    def _start_follow(self) -> None:
-        self._follow_thread = threading.Thread(target=self._follow, name="afd-stream-follow", daemon=True)
-        self._follow_thread.start()
+    def _start_watch(self) -> None:
+        # Spawned here, not in the thread, so close() always has a process to end.
+        process = self._client.subscribe()
+        self._watch_process = process
+        self._watch_thread = threading.Thread(
+            target=self._watch, args=(process,), name="afd-stream-watch", daemon=True
+        )
+        self._watch_thread.start()
 
-    def _stop_follow(self) -> None:
-        self._follow_stop.set()
-        process = self._follow_process
-        if process is not None and process.poll() is None:
+    def _stop_watch(self) -> None:
+        self._watch_stop.set()
+        process = self._watch_process
+        if process is None:
+            return
+        if process.poll() is None:
             process.terminate()
-        if self._follow_thread is not None:
+        if self._watch_thread is not None:
             # A move already in flight must finish before the final placement
             # pass; pactl calls themselves have bounded timeouts.
-            self._follow_thread.join()
-        if process is not None:
-            try:
-                process.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-            if process.stdout is not None:
-                process.stdout.close()
+            self._watch_thread.join()
+        try:
+            process.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        if process.stdout is not None:
+            process.stdout.close()
 
     def close(self) -> RestoreReport:
         with self._close_guard:
             if self._close_result is not None:
                 return self._close_result
-            self._closed.set()
-            self._stop_follow()
+            self._stop_watch()
             report = RestoreReport()
             try:
+                try:
+                    # Streams that arrived after the last event was handled still count.
+                    self._scan(False)
+                except (AfdError, ValueError) as exc:
+                    self._warn(["could not list the captured streams at close: %s" % exc])
                 if self._journal is not None:
                     report = _restore(self._client, self._journal)
-                    if self._follow_warnings:
-                        report = RestoreReport(
-                            report.streams_restored, report.modules_unloaded,
-                            report.default_sink_restored,
-                            report.warnings + tuple(self._follow_warnings),
-                        )
             finally:
                 # _restore retains its journal when final placement or module
                 # cleanup failed, so repair() can retry without this handle.
@@ -560,6 +706,30 @@ def _restore(client: PulseClient, journal: Journal) -> RestoreReport:
                 index, stream.sink_name, destination
             ))
 
+    # Last, so a stream never upmixes into the capture sink on its way out.
+    upmix = journal.data.get("upmix")
+    if isinstance(upmix, dict) and upmix:
+        try:
+            present = {str(stream.index): stream for stream in client.streams()}
+        except MissingDependency as exc:
+            present = None
+            restore_failed = True
+            warnings.append("could not switch PipeWire upmixing back on: %s" % exc)
+        for key in list(upmix) if present is not None else ():
+            stream = present.get(key)
+            if stream is not None:
+                node = stream.properties.get("object.id", "")
+                with _restore_step(journal, "enable-upmix", stream=stream.index, node=node):
+                    switched = bool(node) and pipewire.set_upmix(node, True)
+                if not switched:
+                    restore_failed = True
+                    warnings.append(
+                        "could not switch PipeWire upmixing back on for stream %s" % key
+                    )
+                    continue
+            # A stream that ended took its setting with it.
+            del upmix[key]
+
     report = RestoreReport(len(restored_indices), unloaded, default_restored, tuple(warnings))
     if not restore_failed and not _our_modules(client, capture_name, journal):
         journal.discard()
@@ -643,19 +813,27 @@ def open_tap(request: TapRequest) -> TapHandle:
 
         speakers = _select_sink(client, request.sink)
         reference = _select_sink(client, None) if request.mode in ("system", "exec") else speakers
-        pipewire = "PipeWire" in client.info().get("server_name", "")
+        on_pipewire = "PipeWire" in client.info().get("server_name", "")
         if request.mode == "monitor":
             # Monitor requests cannot reshape the sink: always report its own map
             # and rate, even if isolate-oriented overrides are present.
             # PipeWire's graph is F32. On native PulseAudio retain the sink's own
             # integer format: converting S32 to F32 would lose significant bits.
-            sample_format = _CAPTURE_FORMAT if pipewire else speakers.spec.format
+            sample_format = _CAPTURE_FORMAT if on_pipewire else speakers.spec.format
             shape = _Shape(
                 speakers.spec.rate, speakers.channels, speakers.channel_map, sample_format
             )
-            return TapHandle(client, lock, None, speakers.monitor_source, shape, None, request)
+            handle = TapHandle(client, lock, None, speakers.monitor_source, shape, None,
+                               speakers.name, request, on_pipewire)
+            handle._start_watch()
+            return handle
 
         capture_name = capture_sink_name()
+        graph = _graph_rates(client) if on_pipewire else None
+        requested_map = (
+            ff_to_pulse_map(layout_channels(request.layout)) if request.layout is not None else None
+        )
+        notes: List[str] = []
         matched: List[Stream] = []
         chosen: Optional[Stream] = None
         if request.mode == "isolate":
@@ -668,31 +846,43 @@ def open_tap(request: TapRequest) -> TapHandle:
                     % ", ".join(repr(selector) for selector in request.selectors)
                 )
             chosen = max(matched, key=lambda stream: (stream.spec.channels, stream.spec.rate))
-            shape = _shape_for_stream(request, chosen)
+            pulse_map = requested_map or chosen.channel_map
+            natural_rate = chosen.spec.rate
             to_capture = [stream for stream in matched if stream.sink_name != capture_name]
-            initial = matched
         else:
-            if request.mode == "exec" and request.layout is None:
-                # A pulse sink cannot change its monitor's channel count after the
-                # caller's program connects. Stereo is the only layout that never
-                # fabricates centre/LFE/rear channels for the common unknown case;
-                # multichannel callers supply layout explicitly before launch.
-                shape = _shape(request.rate or reference.spec.rate, ("front-left", "front-right"))
+            # The program is not known yet and a sink cannot be reshaped once it plays.
+            if requested_map is not None:
+                pulse_map = requested_map
+            elif on_pipewire:
+                pulse_map = ff_to_pulse_map(layout_channels(_WIDE_LAYOUT))
             else:
-                shape = _shape_for(request, reference)
-            initial = list(client.streams()) if request.mode == "system" else []
+                pulse_map = reference.channel_map if request.mode == "system" else _STEREO_MAP
+                notes.append(
+                    "PulseAudio remixes every stream to its sink's channels and has no switch "
+                    "for that: the capture sink is %s, and a program with another layout is "
+                    "folded or widened to it. Pass --layout to capture surround unmixed"
+                    % _layout_text(_shape(1, pulse_map).channels, pulse_map)
+                )
+            natural_rate = reference.spec.rate
             to_capture = [
-                stream for stream in initial
+                stream for stream in (client.streams() if request.mode == "system" else ())
                 if stream.sink_name != capture_name and not _is_listen_stream(stream)
             ]
+        if request.rate and graph is not None and request.rate not in graph.allowed:
+            notes.append(
+                "the capture sink was requested at %d Hz but PipeWire's graph runs at %d Hz: "
+                "everything recorded is resampled to %d Hz"
+                % (request.rate, graph.default, request.rate)
+            )
+        shape = _shape(request.rate or _carried_rate(natural_rate, graph), pulse_map)
 
-        if not pipewire:
+        if not on_pipewire:
             native = chosen.spec.format if chosen is not None else reference.spec.format
             if native not in SAMPLE_FORMATS:
                 raise AfdError("PulseAudio sample format %r is not supported" % native)
             shape = shape._replace(format=native)
         journal = _prepare_journal(request, capture_name, reference.name)
-        _load(client, journal, "module-null-sink", _null_arguments(capture_name, shape, pipewire))
+        _load(client, journal, "module-null-sink", _null_arguments(capture_name, shape))
         if request.listen:
             _load(client, journal, "module-loopback", _listen_arguments(capture_name, speakers.name))
 
@@ -703,26 +893,24 @@ def open_tap(request: TapRequest) -> TapHandle:
         actual_shape = _Shape(
             created.spec.rate, created.channels, created.channel_map, created.spec.format
         )
-        handle = TapHandle(client, lock, journal, source, actual_shape, capture_name, request)
+        handle = TapHandle(client, lock, journal, source, actual_shape, capture_name,
+                           capture_name, request, on_pipewire)
+        handle._warn(notes)
+        if chosen is not None and len(
+                {(stream.channel_map, stream.spec.rate) for stream in matched}) > 1:
+            handle._warn([
+                "matched streams have different layouts/rates; the capture sink is shaped "
+                "like the widest, %s (%d channels at %d Hz)"
+                % (_label(chosen), chosen.spec.channels, chosen.spec.rate)
+            ])
 
         if request.mode == "system":
             # Take the default first so streams started during the move cannot be
             # left behind on the previous default.
             _set_default(client, journal, capture_name)
         for stream in to_capture:
-            _move(client, journal, stream, capture_name)
-        handle._record(initial)
-
-        if request.mode == "isolate" and chosen is not None and len(matched) > 1:
-            shapes = {(stream.channel_map, stream.spec.rate) for stream in matched}
-            if len(shapes) > 1:
-                message = "matched streams have different layouts/rates; using widest stream %d (%d channels at %d Hz)" % (
-                    chosen.index, chosen.spec.channels, chosen.spec.rate
-                )
-                handle.warnings += (message,)
-                python_warnings.warn(message, RuntimeWarning, stacklevel=2)
-        if request.mode == "isolate" and request.follow:
-            handle._start_follow()
+            handle._capture(stream)
+        handle._start_watch()
         return handle
     except Exception:
         if handle is not None:

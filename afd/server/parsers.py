@@ -34,7 +34,7 @@ _VOLUME_PERCENT_RE = re.compile(r"/\s*(-?\d+(?:\.\d+)?)\s*%")
 
 
 def parse_info_json(text: str) -> Dict[str, str]:
-    """Normalise ``pactl -f json info`` to ``default_sink`` / ``server_name``."""
+    """Normalise ``pactl -f json info`` to ``default_sink``, ``server_name``, ``default_rate``."""
     data = _load_json(text)
     if data is None:
         data = {}
@@ -43,16 +43,23 @@ def parse_info_json(text: str) -> Dict[str, str]:
     return {
         "default_sink": _as_string(data.get("default_sink_name")),
         "server_name": _as_string(data.get("server_name")),
+        "default_rate": _spec_rate(data.get("default_sample_specification")),
     }
 
 
 def parse_info_text(text: str) -> Dict[str, str]:
-    """Normalise ``pactl info`` to ``default_sink`` / ``server_name``."""
+    """Normalise ``pactl info`` to ``default_sink``, ``server_name``, ``default_rate``."""
     fields = _top_level_fields(text)
     return {
         "default_sink": fields.get("Default Sink", ""),
         "server_name": fields.get("Server Name", ""),
+        "default_rate": _spec_rate(fields.get("Default Sample Specification")),
     }
+
+
+def _spec_rate(value: object) -> str:
+    match = _SPEC_RE.match(_as_string(value))
+    return match.group(3) if match else ""
 
 
 # --- sinks ----------------------------------------------------------------------------------

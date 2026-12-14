@@ -14,6 +14,7 @@ import select
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any, Dict
@@ -34,6 +35,10 @@ from afd.contracts import Busy, TapRequest  # noqa: E402
 PACTL = MOCK_DIR / "pactl"
 CHILD = MOCK_DIR / "lifecycle_child.py"
 CAPTURE_SINK = "afd_sink_lifecycle"
+STEREO = ("front-left", "front-right")
+SURROUND_5_1 = STEREO + ("front-center", "lfe", "rear-left", "rear-right")
+SURROUND_7_1 = SURROUND_5_1 + ("side-left", "side-right")
+UPMIX_PSD = {"channelmix.upmix-method": "psd"}
 
 
 def safe_close(tap) -> None:
@@ -54,6 +59,9 @@ class ServerLifecycleCase(unittest.TestCase):
         self.runtime = self.tmp / "runtime"
         self.environment = {
             "AFD_PACTL": str(PACTL),
+            "AFD_PW_DUMP": str(MOCK_DIR / "pw-dump"),
+            "AFD_PW_CLI": str(MOCK_DIR / "pw-cli"),
+            "AFD_PW_METADATA": str(MOCK_DIR / "pw-metadata"),
             "AFD_MOCK_STATE": str(self.state_path),
             "AFD_RUNTIME_DIR": str(self.runtime),
             "AFD_SINK_NAME": CAPTURE_SINK,
@@ -102,9 +110,27 @@ class ServerLifecycleCase(unittest.TestCase):
         return completed
 
     def update_state(self, mutator) -> None:
-        state = ms.read_state(self.state_path)
-        mutator(state)
-        ms.write_state(self.state_path, state)
+        # Under the mock's lock: an open tap runs pactl from its own thread.
+        with ms.state_transaction(self.state_path) as state:
+            mutator(state)
+
+    def add_stream(self, index: int, sink: str, **fields: Any) -> None:
+        self.update_state(lambda state: ms.add_stream(
+            state, ms.make_stream(index, sink, **fields)))
+
+    def wait_until(self, description: str, predicate, timeout: float = 10.0) -> None:
+        deadline = time.monotonic() + timeout
+        while not predicate():
+            if time.monotonic() > deadline:
+                self.fail("timed out waiting for " + description)
+            time.sleep(0.02)
+
+    def wait_for_stream(self, tap, index: int) -> None:
+        self.wait_until("the tap to report stream %d" % index,
+                        lambda: index in [stream.index for stream in tap.streams()])
+
+    def warnings_about(self, tap, index: int):
+        return [message for message in tap.warnings if "stream %d " % index in message]
 
     def open_tap(self, request: TapRequest):
         tap = server.open_tap(request)
@@ -365,6 +391,223 @@ class ServerLifecycleCase(unittest.TestCase):
         self.assertEqual(after_second["modules"], before["modules"])
         self.assertEqual(after_second["sinks"], before["sinks"])
         self.assertFalse(second_report.default_sink_restored)
+
+    # --- capture-sink shape ---------------------------------------------------------------
+
+    def test_unknown_program_gets_a_7_1_sink_and_streams_keep_their_own_shape(self) -> None:
+        tap = self.open_tap(TapRequest(mode="system", sink="speakers"))
+        capture = self.snapshot()["sinks"][CAPTURE_SINK]
+        self.assertEqual(capture["channel_map"], SURROUND_7_1)
+        self.assertEqual(tap.channels, formats.LAYOUTS["7.1"])
+        self.assertEqual((tap.spec.rate, tap.spec.channels), (48000, 8))
+        # The caller narrows the recording to what really played: the streams stay stereo.
+        self.assertEqual([(stream.index, stream.channels) for stream in tap.streams()],
+                         [(20, ("FL", "FR")), (21, ("FL", "FR"))])
+        self.assertEqual(tap.warnings, ())
+        tap.close()
+
+        tap = self.open_tap(TapRequest(mode="exec", sink="speakers", listen=False))
+        self.assertEqual(self.snapshot()["sinks"][CAPTURE_SINK]["channel_map"], SURROUND_7_1)
+        self.assertEqual(tap.channels, formats.LAYOUTS["7.1"])
+        self.assertEqual(tap.streams(), ())
+        self.assertEqual(tap.warnings, ())
+
+    def test_explicit_layout_wins_in_every_mode(self) -> None:
+        for request, layout in (
+            (TapRequest(mode="system", sink="speakers", layout="5.1"), "5.1"),
+            (TapRequest(mode="exec", sink="speakers", layout="quad"), "quad"),
+            (TapRequest(mode="isolate", selectors=("alpha",), sink="speakers",
+                        layout="5.1(side)", follow=False), "5.1(side)"),
+        ):
+            with self.subTest(mode=request.mode):
+                tap = self.open_tap(request)
+                self.assertEqual(tap.channels, formats.LAYOUTS[layout])
+                self.assertEqual(self.snapshot()["sinks"][CAPTURE_SINK]["channel_map"],
+                                 formats.ff_to_pulse_map(formats.LAYOUTS[layout]))
+                tap.close()
+
+    def test_pulseaudio_keeps_narrow_sinks_and_says_surround_needs_a_layout(self) -> None:
+        def native_pulseaudio(state):
+            state["server"]["name"] = "pulseaudio"
+            state["server"]["default_sink"] = "wide"
+            ms.add_sink(state, ms.make_sink(12, "wide", format="s24le", rate=44100,
+                                            channel_map=SURROUND_5_1))
+
+        self.update_state(native_pulseaudio)
+        tap = self.open_tap(TapRequest(mode="system", sink="speakers"))
+        self.assertEqual(tap.channels, formats.LAYOUTS["5.1"])
+        self.assertEqual((tap.spec.format, tap.spec.rate), ("s24le", 44100))
+        self.assertTrue([message for message in tap.warnings
+                         if "PulseAudio" in message and "--layout" in message],
+                        tap.warnings)
+        # PulseAudio widens the stereo streams to 5.1 by itself: each one is named.
+        self.assertTrue(self.warnings_about(tap, 20), tap.warnings)
+        tap.close()
+
+        tap = self.open_tap(TapRequest(mode="exec", sink="speakers"))
+        self.assertEqual(tap.channels, ("FL", "FR"))
+        self.assertTrue([message for message in tap.warnings
+                         if "PulseAudio" in message and "--layout" in message],
+                        tap.warnings)
+
+    # --- captured streams ------------------------------------------------------------------
+
+    def test_streams_reports_a_stream_that_ended_before_close(self) -> None:
+        tap = self.open_tap(TapRequest(mode="exec", sink="speakers", listen=False))
+        self.add_stream(30, CAPTURE_SINK, channel_map=SURROUND_5_1, app_name="Gamma")
+        self.wait_for_stream(tap, 30)
+        self.update_state(lambda state: state["sink_inputs"].remove(ms.find_stream(state, 30)))
+        # A second program starts and close() comes before its event was handled.
+        self.add_stream(31, CAPTURE_SINK, channel_map=STEREO, app_name="Delta")
+        tap.close()
+        self.assertEqual([(stream.index, stream.channels) for stream in tap.streams()],
+                         [(30, formats.LAYOUTS["5.1"]), (31, ("FL", "FR"))])
+        self.assertEqual(self.snapshot()["streams"][31]["sink"], "speakers")
+
+    def test_monitor_reports_the_streams_of_the_monitored_sink_only(self) -> None:
+        before = self.snapshot()
+        tap = self.open_tap(TapRequest(mode="monitor", sink="headphones"))
+        self.wait_for_stream(tap, 21)
+        self.add_stream(32, "headphones", app_name="Epsilon")
+        self.wait_for_stream(tap, 32)
+        self.assertEqual([stream.index for stream in tap.streams()], [21, 32])
+        self.update_state(lambda state: state["sink_inputs"].remove(ms.find_stream(state, 32)))
+        tap.close()
+        self.assertEqual([stream.index for stream in tap.streams()], [21, 32])
+        self.assert_restored(before, self.snapshot())
+
+    def test_a_stream_with_channels_the_sink_lacks_is_named_with_the_remedy(self) -> None:
+        tap = self.open_tap(TapRequest(mode="exec", sink="speakers", listen=False))
+        self.add_stream(30, CAPTURE_SINK, app_name="Wide", channel_map=SURROUND_5_1 + (
+            "front-left-of-center", "front-right-of-center"))
+        self.add_stream(31, CAPTURE_SINK, app_name="Solo", channel_map=("mono",))
+        self.add_stream(32, CAPTURE_SINK, app_name="Fits", channel_map=SURROUND_5_1)
+        for index in (30, 31, 32):
+            self.wait_for_stream(tap, index)
+        wide = self.warnings_about(tap, 30)
+        self.assertEqual(len(wide), 1, tap.warnings)
+        self.assertIn("(Wide)", wide[0])
+        self.assertIn("FLC, FRC", wide[0])
+        self.assertIn("--layout '7.1(wide)'", wide[0])
+        mono = self.warnings_about(tap, 31)
+        self.assertEqual(len(mono), 1, tap.warnings)
+        self.assertIn("--layout mono", mono[0])
+        self.assertEqual(self.warnings_about(tap, 32), [])
+        tap.close()
+
+        # The same rule guards an explicit layout that is narrower than the program.
+        tap = self.open_tap(TapRequest(mode="exec", sink="speakers", layout="stereo",
+                                       listen=False))
+        self.add_stream(33, CAPTURE_SINK, app_name="Film", channel_map=SURROUND_5_1)
+        self.wait_for_stream(tap, 33)
+        film = self.warnings_about(tap, 33)
+        self.assertEqual(len(film), 1, tap.warnings)
+        self.assertIn("FC, LFE, BL, BR", film[0])
+        self.assertIn("--layout 5.1", film[0])
+
+    # --- upmix ------------------------------------------------------------------------------
+
+    def make_alpha_upmix(self) -> None:
+        self.update_state(
+            lambda state: ms.find_stream(state, 20)["channelmix"].update(UPMIX_PSD))
+
+    def test_upmixing_stream_is_switched_off_before_the_move_and_back_on_close(self) -> None:
+        self.make_alpha_upmix()
+        before = self.snapshot()
+        tap = self.open_tap(TapRequest(mode="system", sink="speakers"))
+        during = self.snapshot()["streams"]
+        self.assertEqual(during[20]["sink"], CAPTURE_SINK)
+        self.assertIs(during[20]["upmix"], False)
+        # A stream that synthesizes nothing is left exactly as it was.
+        self.assertIs(during[21]["upmix"], True)
+        # Switched off before its first sample reached the capture sink: nothing to report.
+        self.assertEqual(tap.warnings, ())
+        report = tap.close()
+        self.assertEqual(report.warnings, ())
+        self.assert_restored(before, self.snapshot())
+
+    def test_stream_born_upmixing_on_the_capture_sink_is_switched_off_and_reported(self) -> None:
+        tap = self.open_tap(TapRequest(mode="exec", sink="speakers", listen=False))
+        self.add_stream(30, CAPTURE_SINK, app_name="Late", channelmix=UPMIX_PSD)
+        self.wait_for_stream(tap, 30)
+        self.wait_until("the upmix warning", lambda: self.warnings_about(tap, 30))
+        self.assertIs(self.snapshot()["streams"][30]["upmix"], False)
+        self.assertIn("first moments", self.warnings_about(tap, 30)[0])
+        tap.close()
+        after = self.snapshot()["streams"][30]
+        self.assertEqual((after["sink"], after["upmix"]), ("speakers", True))
+
+    def test_stream_shaped_like_the_sink_is_never_touched(self) -> None:
+        self.make_alpha_upmix()
+        tap = self.open_tap(TapRequest(
+            mode="isolate", selectors=("alpha",), sink="speakers", follow=False))
+        self.assertIs(self.snapshot()["streams"][20]["upmix"], True)
+        self.assertEqual(tap.warnings, ())
+
+    def test_upmix_that_cannot_be_switched_off_or_read_is_a_warning(self) -> None:
+        self.make_alpha_upmix()
+        with mock.patch.dict(os.environ, {"AFD_MOCK_PW_CLI_INERT": "1"}):
+            tap = self.open_tap(TapRequest(mode="system", sink="speakers"))
+        stuck = self.warnings_about(tap, 20)
+        self.assertEqual(len(stuck), 1, tap.warnings)
+        self.assertIn("could not switch that off", stuck[0])
+        self.assertIn("--layout stereo", stuck[0])
+        tap.close()
+
+        with mock.patch.dict(os.environ, {"AFD_PW_DUMP": str(self.tmp / "no-such-pw-dump")}):
+            tap = self.open_tap(TapRequest(mode="system", sink="speakers"))
+        unknown = [message for message in tap.warnings if "pw-dump" in message]
+        self.assertEqual(len(unknown), 1, tap.warnings)
+        self.assertIn("--layout", unknown[0])
+
+    def test_repair_switches_upmix_back_on_after_sigkill(self) -> None:
+        self.make_alpha_upmix()
+        before = self.snapshot()
+        child = self.spawn_child(mode="system", sink="speakers", listen=True)
+        self.wait_child_ready(child)
+        self.kill_child(child)
+        crashed = self.snapshot()["streams"][20]
+        self.assertEqual((crashed["sink"], crashed["upmix"]), (CAPTURE_SINK, False))
+
+        report = server.repair()
+        self.assertEqual(report.warnings, ())
+        self.assert_restored(before, self.snapshot())
+        self.assertEqual(server.state(), "inactive")
+
+    # --- rate -------------------------------------------------------------------------------
+
+    def test_capture_follows_the_rate_the_graph_carries_the_program_at(self) -> None:
+        def off_rate(state):
+            ms.find_stream(state, 20)["sample_spec"]["rate"] = 44100
+
+        self.update_state(off_rate)
+        request = TapRequest(mode="isolate", selectors=("alpha",), sink="speakers",
+                             follow=False)
+        # A graph fixed at 48 kHz resamples the stream before any sink: capturing at 44.1 kHz
+        # would resample a second time.
+        tap = self.open_tap(request)
+        self.assertEqual(tap.spec.rate, 48000)
+        rate = self.warnings_about(tap, 20)
+        self.assertEqual(len(rate), 1, tap.warnings)
+        self.assertIn("44100 Hz", rate[0])
+        self.assertIn("48000 Hz", rate[0])
+        tap.close()
+
+        self.update_state(
+            lambda state: state["server"]["clock"].update(allowed=[44100, 48000]))
+        tap = self.open_tap(request)
+        self.assertEqual(tap.spec.rate, 44100)
+        self.assertEqual(tap.warnings, ())
+        tap.close()
+
+        def native_pulseaudio(state):
+            state["server"]["name"] = "pulseaudio"
+            del state["server"]["clock"]
+
+        self.update_state(native_pulseaudio)
+        tap = self.open_tap(request)
+        self.assertEqual(tap.spec.rate, 44100)
+        self.assertEqual(tap.warnings, ())
 
     def test_second_open_tap_is_busy_and_reports_active(self) -> None:
         self.assertEqual(server.state(), "inactive")

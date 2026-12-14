@@ -114,14 +114,24 @@ def make_stream(index: int, sink: str, format: str = DEFAULT_FORMAT,
                 pid: Optional[int] = None, media_name: str = "mock-stream",
                 corked: bool = False, muted: bool = False,
                 volume_percent: Optional[float] = 100.0,
-                properties: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+                properties: Optional[Dict[str, str]] = None,
+                channelmix: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     positions = tuple(channel_map) if channel_map is not None else default_channel_map(2)
     props = {
         "application.name": app_name,
         "application.process.binary": app_binary,
         "media.name": media_name,
         "media.class": "Stream/Output/Audio",
+        "object.id": str(index),
     }
+    # PipeWire's defaults: the switch is on, but nothing is synthesized without a method.
+    mixer = {
+        "channelmix.upmix": True,
+        "channelmix.upmix-method": "none",
+        "channelmix.fc-cutoff": 0.0,
+        "channelmix.lfe-cutoff": 0.0,
+    }
+    mixer.update(channelmix or {})
     if pid is not None:
         props["application.process.id"] = str(pid)
     props.update(properties or {})
@@ -135,6 +145,7 @@ def make_stream(index: int, sink: str, format: str = DEFAULT_FORMAT,
         "mute": bool(muted),
         "volume_percent": volume_percent,
         "properties": props,
+        "channelmix": mixer,
     }
 
 
@@ -151,6 +162,7 @@ def new_state(default_sink: str = "speakers") -> Dict[str, Any]:
             "default_sink": default_sink,
             "default_source": "",
             "default_spec": sample_spec(DEFAULT_FORMAT, DEFAULT_RATE, 2),
+            "clock": {"rate": DEFAULT_RATE, "allowed": [DEFAULT_RATE], "force": 0},
         },
         "sinks": [],
         "sources": [],
@@ -353,6 +365,7 @@ def snapshot(path: Union[str, os.PathLike]) -> Dict[str, Any]:
             "pid": props.get("application.process.id"),
             "corked": bool(stream.get("corked")),
             "muted": bool(stream.get("mute")),
+            "upmix": stream.get("channelmix", {}).get("channelmix.upmix"),
         }
     modules = tuple(sorted((module["name"], module["argument"])
                            for module in state.get("modules", [])))
