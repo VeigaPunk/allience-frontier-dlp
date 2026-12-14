@@ -102,7 +102,7 @@ class Sink:
 class Stream:
     """One playback stream (pulse sink-input)."""
     index: int
-    sink_name: str
+    sink_name: str                     # "" while the server has not linked the stream to a sink
     spec: SampleSpec
     channels: Tuple[str, ...]
     channel_map: Tuple[str, ...]

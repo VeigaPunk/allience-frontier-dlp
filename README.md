@@ -225,8 +225,8 @@ sink is restored and `afd`'s modules are unloaded, before post-processing starts
 - **Trimming is sample-accurate and never removes program samples.**
 - **Warnings are not hidden.** Whatever may have degraded a capture — a stream the server
   resampled or remixed, a stream that is muted or not at full volume, overruns, a recording
-  that fell behind real time, a signal at full scale, a rate or depth conversion — is printed,
-  returned in `--json` and written to the manifest.
+  that fell behind real time, a signal at full scale, a rate conversion, a bit depth below the
+  one asked for — is printed, returned in `--json` and written to the manifest.
 
 The tap is behind the application: what `afd` records is what the application sent to the
 server. A stream volume below 100 %, a muted stream, or loudness normalization in the player
@@ -313,7 +313,7 @@ The manifest is `<output>.json`; its schema is described in
 ```sh
 afd record --app mpv -o film.flac               # the stream's own layout
 afd record --system --split -o ~/Music/         # one file per section, generated names
-afd run --codec wav -o game.wav -- ./game       # 7.1 sink, the channels the game has
+afd run --codec wavpack -o game.wv -- ./game    # 7.1 sink, the channels the game has
 afd record --sink alsa_output.hdmi --duration 60 --codec wav
 afd trim take.caf --select 5.1 -o take.flac     # six channels of a wider recording
 afd analyze take.flac --json

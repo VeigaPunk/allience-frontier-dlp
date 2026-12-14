@@ -108,6 +108,10 @@ def process(master: Path, out: Path, options: PostOptions,
   from its own program range.
 - When `process` fails it removes the audio files it wrote, so no file is left without a
   manifest.
+- `analyze` and `process` raise `TargetNotFound` for a missing path or a file without a
+  decodable audio stream.
+- The manifest separates `output.warnings` (something deviates from what was asked, or signal
+  is lost) from `output.notes` (what was done by default, such as the bit depth chosen).
 - `context` carries the `source` and `capture` sections of the manifest; `process` adds `trim`,
   `analysis` and `output` and writes `<output>.json` (schema in docs/MANIFEST.md).
 

@@ -120,8 +120,8 @@ Use `--app`, `--system` or `afd run` to record a program rather than a device.
   support. Each such conversion is recorded in the manifest and reported as a warning.
 - **PipeWire carries 32-bit float**, so that is the captured format there, whatever the program
   played. WAV and WavPack store it unchanged. FLAC and ALAC hold integers: they get 24 bits
-  with dither unless `--bits` says otherwise, and `afd` reports the conversion on every such
-  capture. A 16- or 24-bit program loses nothing audible by that, but the file is not
+  with dither unless `--bits` says otherwise, and the manifest notes the conversion
+  (`output.notes`). A 16- or 24-bit program loses nothing audible by that, but the file is not
   bit-identical to the float capture; choose `--codec wav` or `wavpack` when it has to be.
 - Float samples above full scale are legal in the capture and are kept by WAV and WavPack in
   float; integer formats clip them, and the manifest counts them.
