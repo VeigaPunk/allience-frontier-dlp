@@ -37,8 +37,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from afd import contracts, formats
+from tests.scratch import scratch_root
 
-SCRATCH_ROOT = Path("/fast/scratch/afdlp/server")
+SCRATCH_ROOT = scratch_root("server-live")
 RATE = 48000
 AMPLITUDE = 0.2
 PLAYER_SECONDS = 30.0

@@ -70,7 +70,7 @@ class InfoParserTests(unittest.TestCase):
         expected = {"default_sink": "", "server_name": "", "default_rate": ""}
         self.assertEqual(parsers.parse_info_json("{}"), expected)
         self.assertEqual(parsers.parse_info_json(""), expected)
-        self.assertEqual(parsers.parse_info_text("Host Name: plazir27\n"), expected)
+        self.assertEqual(parsers.parse_info_text("Host Name: host\n"), expected)
 
 
 class RecordedSinkParserTests(unittest.TestCase):
