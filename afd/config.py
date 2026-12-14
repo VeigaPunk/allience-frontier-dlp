@@ -15,6 +15,7 @@ CONFIG_KEYS = frozenset({
     "AFD_LAYOUT",
     "AFD_RATE",
     "AFD_NO_LISTEN",
+    "AFD_LISTEN_SINK",
     "AFD_NO_FOLLOW",
     "AFD_WAIT",
     "AFD_BACKEND",

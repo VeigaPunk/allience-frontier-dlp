@@ -10,6 +10,11 @@
 # sets PYTHONSAFEPATH so background "python3 -m afd" workers re-import the
 # installed copy. The launcher and the package copy carry markers; --uninstall
 # removes only afd-owned files and leaves the configuration directory in place.
+#
+# A package copy rather than a zipapp: the files stay readable where a traceback
+# points, a background worker imports exactly the copy that started it, and an
+# installation is replaced by one directory rename instead of rewriting an
+# archive that a running capture may still be importing from.
 set -euo pipefail
 
 prog=${0##*/}

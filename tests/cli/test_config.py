@@ -324,7 +324,17 @@ class PrecedenceTests(_ConfigTestCase):
         tap = self.parse("record", environ=environ).run_options.tap
         self.assertEqual(tap.mode, "isolate")
         self.assertEqual(tap.selectors, ("env-app",))
-        self.assertEqual(tap.sink, "env-sink")
+        self.assertIsNone(tap.sink, "the sink to monitor is not where rerouted audio is played")
+
+        listening = dict(environ, AFD_LISTEN_SINK="env-headphones")
+        tap = self.parse("record", environ=listening).run_options.tap
+        self.assertEqual((tap.mode, tap.sink), ("isolate", "env-headphones"))
+        tap = self.parse("record", "--app", "x", "--listen-sink", "cli-headphones", environ=listening).run_options.tap
+        self.assertEqual(tap.sink, "cli-headphones")
+        tap = self.parse("run", "--", "mpv", environ=listening).run_options.tap
+        self.assertEqual((tap.mode, tap.selectors, tap.sink), ("exec", (), "env-headphones"))
+        tap = self.parse("record", "--sink", "cli-sink", environ=listening).run_options.tap
+        self.assertEqual((tap.mode, tap.sink), ("monitor", "cli-sink"))
 
         tap = self.parse("record", "--app", "cli-app", environ=environ).run_options.tap
         self.assertEqual(tap.mode, "isolate")

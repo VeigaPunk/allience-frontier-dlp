@@ -182,28 +182,32 @@ def _post_options(args: argparse.Namespace, config: Mapping[str, str]) -> PostOp
 def _target_request(args: argparse.Namespace, config: Mapping[str, str]) -> TapRequest:
     command_target = any(getattr(args, name, None) is not None for name in ("sink", "app", "system"))
     if command_target:
-        sink = getattr(args, "sink", None)
+        monitored = getattr(args, "sink", None)
         selectors = tuple(getattr(args, "app", None) or ())
         system = bool(getattr(args, "system", False))
     else:
-        sink = config.get("AFD_SINK")
+        monitored = config.get("AFD_SINK")
         selectors = (config["AFD_APP"],) if config.get("AFD_APP") else ()
         system = as_bool(config["AFD_SYSTEM"], "AFD_SYSTEM") if "AFD_SYSTEM" in config else False
-    if system:
+    if args.command == "run":
+        # A configured default target (AFD_APP, AFD_SYSTEM, AFD_SINK) does not apply to `run`.
+        mode, selectors = "exec", ()
+    elif system:
         if selectors:
             raise UsageError("--system and --app are mutually exclusive")
         mode = "system"
     elif selectors:
-        if command_target and sink is not None:
-            raise UsageError("--sink and --app are mutually exclusive")
         mode = "isolate"
     else:
-        mode = "exec" if args.command == "run" else "monitor"
-    listen_sink = getattr(args, "listen_sink", None)
-    if listen_sink is not None:
-        if mode == "monitor":
+        mode = "monitor"
+    # TapRequest.sink is the sink to monitor, or in every other mode the sink that keeps the
+    # rerouted audio audible.
+    if mode == "monitor":
+        if getattr(args, "listen_sink", None) is not None:
             raise UsageError("--listen-sink needs --app, --system or run: a monitor capture reroutes nothing")
-        sink = listen_sink
+        sink = monitored
+    else:
+        sink = _setting(args, config, "listen_sink", "AFD_LISTEN_SINK", None)
     layout = _layout(_setting(args, config, "layout", "AFD_LAYOUT", _TAP_DEFAULTS["layout"]))
     rate = _setting(args, config, "rate", "AFD_RATE", _TAP_DEFAULTS["rate"], _int)
     if rate is not None and rate <= 0:
@@ -223,9 +227,6 @@ def _target_request(args: argparse.Namespace, config: Mapping[str, str]) -> TapR
 
 def _run_options(args: argparse.Namespace, config: Mapping[str, str]) -> RunOptions:
     tap = _target_request(args, config)
-    if args.command == "run":
-        # A configured default target (AFD_APP, AFD_SYSTEM) does not apply to `run`.
-        tap = dataclasses.replace(tap, mode="exec", selectors=())
     post = _post_options(args, config)
     duration = _setting(args, config, "duration", "AFD_DURATION", _CAPTURE_DEFAULTS["duration_s"], _float)
     silence = _setting(args, config, "stop_after_silence", "AFD_STOP_AFTER_SILENCE", _CAPTURE_DEFAULTS["stop_after_silence_s"], _float)

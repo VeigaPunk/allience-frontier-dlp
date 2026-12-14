@@ -86,7 +86,9 @@ def private_server_only(obj: Any) -> Any:
 
 # --- the private audio server ---------------------------------------------------------------
 
-_NO_HARDWARE = """\
+# WirePlumber 0.5 reads the profile, 0.4 the Lua settings; each ignores the other's file.
+_NO_HARDWARE = {
+    "wireplumber.conf.d/90-no-hardware.conf": """\
 wireplumber.profiles = {
   main = {
     hardware.audio = disabled
@@ -94,7 +96,14 @@ wireplumber.profiles = {
     hardware.video-capture = disabled
   }
 }
-"""
+""",
+    "main.lua.d/90-no-hardware.lua": """\
+alsa_monitor.enabled = false
+v4l2_monitor.enabled = false
+libcamera_monitor.enabled = false
+""",
+    "bluetooth.lua.d/90-no-hardware.lua": "bluez_monitor.enabled = false\n",
+}
 
 
 def _stop_with_parent() -> None:
@@ -146,10 +155,12 @@ class PrivateServer:
         socket_path = self.runtime / "pulse" / "native"
         if len(str(socket_path)) > 100:
             raise unittest.SkipTest("scratch path too long for a unix socket: %s" % socket_path)
-        drop_in = self.config / "wireplumber" / "wireplumber.conf.d"
-        for path in (self.runtime, self.home, drop_in, self.root / "state", self.root / "cache"):
+        for path in (self.runtime, self.home, self.root / "state", self.root / "cache"):
             path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        (drop_in / "90-no-hardware.conf").write_text(_NO_HARDWARE, encoding="ascii")
+        for name, text in _NO_HARDWARE.items():
+            path = self.config / "wireplumber" / name
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path.write_text(text, encoding="ascii")
         try:
             self._spawn("pipewire")
             self._wait(lambda: (self.runtime / "pipewire-0").exists(), "the pipewire socket")
@@ -157,6 +168,10 @@ class PrivateServer:
             self._spawn("pipewire-pulse")
             self._wait(socket_path.exists, "the pulse socket")
             self._wait(self._has_default_sink, "a default sink")
+            cards = self._pactl("list", "short", "cards")
+            if cards is None or cards.strip():
+                raise unittest.SkipTest(
+                    "the private test server sees hardware devices; refusing to run on it: %r" % cards)
         except unittest.SkipTest:
             self.stop()
             raise
@@ -170,17 +185,20 @@ class PrivateServer:
             start_new_session=True, preexec_fn=_stop_with_parent,
         ))
 
-    def _has_default_sink(self) -> bool:
+    def _pactl(self, *args: str) -> Optional[str]:
         env = dict(self._daemon_environment(), PULSE_SERVER=self.environment()["PULSE_SERVER"])
         try:
             proc = subprocess.run(
-                [PACTL, "get-default-sink"], env=env, stdin=subprocess.DEVNULL,
+                [PACTL] + list(args), env=env, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, timeout=10,
             )
         except (OSError, subprocess.SubprocessError):
-            return False
-        name = proc.stdout.strip()
-        return proc.returncode == 0 and bool(name) and not name.startswith("@")
+            return None
+        return proc.stdout if proc.returncode == 0 else None
+
+    def _has_default_sink(self) -> bool:
+        name = (self._pactl("get-default-sink") or "").strip()
+        return bool(name) and not name.startswith("@")
 
     def _wait(self, ready: Callable[[], bool], what: str, timeout: float = 15.0) -> None:
         deadline = time.monotonic() + timeout
