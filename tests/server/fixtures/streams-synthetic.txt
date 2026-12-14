@@ -19,7 +19,7 @@ Sink Input #617
 		application.name = "再生アプリ — 测试"
 		application.process.binary = "probe-bin"
 		application.process.id = "324178"
-		application.process.user = "vgpnk"
+		application.process.user = "user"
 		test.equals = "a=b=c"
 		test.empty = ""
 		test.bsquote = "left \\" right"
