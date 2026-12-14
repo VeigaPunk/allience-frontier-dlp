@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "afd"
+dynamic = ["version"]
+description = "Record lossless audio from a PipeWire or PulseAudio output"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = []
+keywords = ["audio", "pipewire", "pulseaudio", "recording", "ffmpeg"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Multimedia :: Sound/Audio :: Capture/Recording",
+]
+
+[project.scripts]
+afd = "afd.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["afd*"]
+namespaces = false
+
+[tool.setuptools.dynamic]
+version = { attr = "afd.__version__" }

@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# afd — run from a source checkout without installing.
+# Puts the checkout on PYTHONPATH and runs the package as "python -m afd".
+set -euo pipefail
+
+self=$(readlink -f -- "${BASH_SOURCE[0]}")
+root=$(cd -- "$(dirname -- "$self")/.." && pwd)
+
+if [[ ! -f $root/afd/__init__.py ]]; then
+  printf 'afd: not an afd source checkout (missing %s/afd/__init__.py)\n' "$root" >&2
+  exit 1
+fi
+
+PYTHONPATH=$root${PYTHONPATH:+:$PYTHONPATH}
+export PYTHONPATH
+# Keep an unrelated "afd" directory in the caller's cwd from shadowing the
+# checkout on Python versions that support safe-path startup.
+export PYTHONSAFEPATH=1
+exec python3 -m afd "$@"
