@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=AFD toggle
+Comment=Start or stop recording what is playing (Allience Frontier DLP)
+Exec=afd toggle
+Icon=media-record
+Terminal=false
+NoDisplay=false
+Categories=AudioVideo;Audio;
