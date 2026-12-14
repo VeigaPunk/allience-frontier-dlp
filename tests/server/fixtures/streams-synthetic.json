@@ -1,0 +1,82 @@
+[
+  {
+    "index": 617,
+    "driver": "PipeWire",
+    "owner_module": null,
+    "client": "616",
+    "sink": 611,
+    "sample_specification": "s16le 2ch 48000Hz",
+    "channel_map": "front-left,front-right",
+    "format": "pcm, format.sample_format = \"\\\"s16le\\\"\"  format.rate = \"48000\"",
+    "corked": false,
+    "mute": true,
+    "volume": {
+      "front-left": {
+        "value": 26214,
+        "value_percent": "40%",
+        "db": "-23.88 dB"
+      },
+      "front-right": {
+        "value": 65536,
+        "value_percent": "100%",
+        "db": "0.00 dB"
+      }
+    },
+    "balance": 0.0,
+    "buffer_latency_usec": 0.0,
+    "sink_latency_usec": 0.0,
+    "resample_method": "PipeWire",
+    "properties": {
+      "media.name": "第一行 \"quoted\" and C:\\temp\\file\n第二行 \\ end",
+      "application.name": "再生アプリ — 测试",
+      "application.process.binary": "probe-bin",
+      "application.process.id": "324178",
+      "application.process.user": "vgpnk",
+      "test.equals": "a=b=c",
+      "test.empty": "",
+      "test.bsquote": "left \\\" right",
+      "test.trailing": "ends\\",
+      "test.c-style": "C:\\new\\table",
+      "test.escaped-newline": "line1\nline2",
+      "test.tab": "a\tb",
+      "test.multiline": "first\n\t\tapplication.name = \"not a key\"\nlast"
+    }
+  },
+  {
+    "index": 618,
+    "driver": "PipeWire",
+    "owner_module": null,
+    "client": "619",
+    "sink": 52,
+    "sample_specification": "s32le 3ch 48000Hz",
+    "channel_map": "front-left,front-right,aux0",
+    "corked": true,
+    "mute": false,
+    "balance": 0.0,
+    "properties": {
+      "application.process.binary": "aux-player"
+    }
+  },
+  {
+    "index": 619,
+    "driver": "PipeWire",
+    "owner_module": null,
+    "client": "620",
+    "sink": "alsa_output.pci-0000_01_00.1.hdmi-stereo",
+    "sample_specification": "float32le 1ch 44100Hz",
+    "channel_map": "mono",
+    "corked": false,
+    "mute": false,
+    "volume": {
+      "mono": {
+        "value": 42598,
+        "value_percent": "65%",
+        "db": "-6.00 dB"
+      }
+    },
+    "properties": {
+      "media.name": "only media",
+      "application.process.id": "not-a-number"
+    }
+  }
+]

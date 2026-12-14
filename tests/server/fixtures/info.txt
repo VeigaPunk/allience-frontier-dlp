@@ -1,0 +1,15 @@
+Server String: /run/user/1000/pulse/native
+Library Protocol Version: 35
+Server Protocol Version: 35
+Is Local: yes
+Client Index: 111
+Tile Size: 65472
+User Name: vgpnk
+Host Name: plazir27
+Server Name: PulseAudio (on PipeWire 1.6.9)
+Server Version: 15.0.0
+Default Sample Specification: float32le 2ch 48000Hz
+Default Channel Map: front-left,front-right
+Default Sink: alsa_output.pci-0000_01_00.1.hdmi-stereo
+Default Source: alsa_input.usb-Generic_USB_Audio-00.HiFi_7_1__Line__source
+Cookie: edf5:ca53
