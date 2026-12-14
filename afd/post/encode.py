@@ -78,6 +78,85 @@ class EncodeResult:
     source_samples: int
     source_rate: int
     warnings: Tuple[str, ...]
+    notes: Tuple[str, ...] = ()
+
+
+# Samples per frame handed on by the cut. The master's container decides how
+# its audio is packetised (128 frames for an 8-channel float CAF, 4096 for a
+# WAV) and the cut leaves a first frame of any length; everything after the
+# cut must see neither, or dither and encoder blocks would follow the
+# container instead of the samples.
+_FRAME_SAMPLES = 4096
+
+# Block sizes FLAC can signal without spelling them out, as ffmpeg lists them.
+_FLAC_BLOCK_SIZES = (192, 576, 1152, 2304, 4608, 256, 512, 1024, 2048, 4096,
+                     8192, 16384, 32768)
+
+# Raw elementary streams: nothing but frames, so a reader has to guess the
+# format from the content unless it is told.
+_HEADERLESS = ("ac3", "eac3")
+
+# ffmpeg's ALAC encoder sizes the packet of a short final frame for a single
+# element header. With more than two channels there are several, and a final
+# frame of one or two samples overflows the packet: ffmpeg aborts (measured
+# with 4.4.1, 6.0.1 and n9.0.2, 3 to 8 channels, 16 and 24 bits). Anything
+# under eight samples is treated as unsafe.
+_ALAC_FRAME = 4096
+_ALAC_SHORT_FRAME = 8
+
+
+def _alac_short_tail(codec: str, channels: int, samples: int) -> int:
+    """Samples missing for a final frame the ALAC encoder can compress; else 0."""
+    if codec != "alac" or channels <= 2:
+        return 0
+    tail = samples % _ALAC_FRAME
+    return _ALAC_SHORT_FRAME - tail if 0 < tail < _ALAC_SHORT_FRAME else 0
+
+
+def widen_range(codec: str, channels: int, start: int, end: int,
+                total: int) -> Tuple[int, int, Optional[str]]:
+    """[start, end), or a few samples more where the codec needs them.
+
+    Only padding grows, by samples of the master itself, and only when the
+    master has them; the third item says so. A range that cannot grow is
+    returned as it is and `encode` copes with it.
+    """
+    missing = _alac_short_tail(codec.lower(), channels, end - start)
+    if not missing:
+        return start, end, None
+    if end + missing <= total:
+        end += missing
+    elif start >= missing:
+        start -= missing
+    else:
+        return start, end, None
+    return start, end, (
+        "kept %d more samples of padding than pad_s asks for: ffmpeg's ALAC encoder "
+        "cannot compress a multichannel file that ends on a frame of fewer than %d samples"
+        % (missing, _ALAC_SHORT_FRAME)
+    )
+
+
+def _block_samples(codec: str, rate: int, channels: int) -> Optional[int]:
+    """Samples per encoded block for the encoders that accept one from outside.
+
+    The flac and wavpack encoders choose a block size only when none is set,
+    and recent ffmpeg sets it to the length of the first frame it happens to
+    deliver. That gave 95-sample FLAC blocks for a real capture and made
+    WavPack refuse anything under 128. These are the sizes the two encoders
+    choose by themselves, so the file is the same with every ffmpeg.
+    """
+    if codec == "flac":
+        limit = rate * 105 // 1000
+        return max([size for size in _FLAC_BLOCK_SIZES if size <= limit] or [192])
+    if codec == "wavpack":
+        block = rate if rate % 2 else rate // 2
+        while block * channels > 150000:
+            block //= 2
+        while block * channels < 40000:
+            block *= 2
+        return block
+    return None
 
 
 def _run(command: Sequence[str]) -> subprocess.CompletedProcess:
@@ -281,7 +360,11 @@ def _filters(start: int, end: int, source: StreamInfo, target_layout: str,
              fold_indices: Optional[Tuple[int, ...]], downmix: bool,
              target_rate: int, sample_format: Optional[str], bits: Optional[int],
              dither: bool, layout_api: bool) -> str:
-    chain = ["atrim=start_sample=%d:end_sample=%d" % (start, end), "asetpts=N/SR/TB"]
+    chain = [
+        "atrim=start_sample=%d:end_sample=%d" % (start, end),
+        "asetpts=N/SR/TB",
+        "asetnsamples=n=%d:p=0" % _FRAME_SAMPLES,
+    ]
     if fold_indices is not None:
         mappings = ["c%d=c%d" % (new, old) for new, old in enumerate(fold_indices)]
         chain.append("pan=%s|%s" % (target_layout, "|".join(mappings)))
@@ -305,15 +388,21 @@ def _filters(start: int, end: int, source: StreamInfo, target_layout: str,
     return ",".join(chain)
 
 
-def _base_command(ffmpeg: str, path: Path) -> List[str]:
-    return [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(path),
-            "-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1"]
+def _base_command(ffmpeg: str, path: Path, demuxer: Optional[str] = None) -> List[str]:
+    command = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
+    if demuxer is not None:
+        command += ["-f", demuxer]
+    return command + ["-i", str(path), "-map", "0:a:0", "-vn", "-sn", "-dn",
+                      "-map_metadata", "-1"]
 
 
-def _decode_command(ffmpeg: str, path: Path, raw_format: str) -> List[str]:
+def _decode_command(ffmpeg: str, path: Path, raw_format: str,
+                    demuxer: Optional[str] = None) -> List[str]:
     codec = {"s16le": "pcm_s16le", "s24le": "pcm_s24le",
              "s32le": "pcm_s32le", "f32le": "pcm_f32le"}[raw_format]
-    return _base_command(ffmpeg, path) + ["-acodec", codec, "-f", raw_format, "pipe:1"]
+    return _base_command(ffmpeg, path, demuxer) + [
+        "-acodec", codec, "-f", raw_format, "pipe:1",
+    ]
 
 
 def _reference_command(ffmpeg: str, path: Path, filter_chain: str,
@@ -382,8 +471,9 @@ def _verify_lossless(ffmpeg: str, master: Path, output: Path, filter_chain: str,
     return frames
 
 
-def _count_decoded(ffmpeg: str, output: Path, channels: int) -> int:
-    process = _popen(_decode_command(ffmpeg, output, "f32le"))
+def _count_decoded(ffmpeg: str, output: Path, channels: int,
+                   demuxer: Optional[str]) -> int:
+    process = _popen(_decode_command(ffmpeg, output, "f32le", demuxer))
     frames = 0
     remainder = b""
     frame_bytes = channels * 4
@@ -442,11 +532,17 @@ def _measure_over_scale(ffmpeg: str, master: Path, filter_chain: str,
 def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
            target_channels: Tuple[str, ...], options: contracts.PostOptions,
            fold_indices: Optional[Tuple[int, ...]], downmix: bool,
-           source_over_scale: int, notes: Sequence[str] = ()) -> EncodeResult:
+           source_over_scale: int, reported: Sequence[str] = (),
+           noted: Sequence[str] = ()) -> EncodeResult:
     """Encode [start, end) of the master and verify the result by decoding it.
 
     `fold_indices` are the master positions of `target_channels` when some
-    channels are left out; `notes` are warnings the caller already has.
+    channels are left out; `reported` and `noted` are warnings and notes the
+    caller already has.
+
+    A warning says that the result deviates from what was asked or that signal
+    was lost, and is also raised as `RuntimeWarning`. A note records a choice
+    made by default and stays in the result.
     """
     codec = options.codec.lower()
     spec = CODECS.get(codec)
@@ -477,13 +573,20 @@ def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
         start, end, info, target_layout, fold_indices, downmix, rate,
         sample_format, bits, dither, layout_api,
     )
-    messages = list(notes)
+    messages = list(reported)
+    notes = list(noted)
     if rate != info.rate:
         messages.append(
             "%s supports only fixed sample rates; resampled %d Hz to %d Hz"
             % (codec, info.rate, rate)
         )
-    if dither:
+    if dither and options.bits is None:
+        notes.append(
+            "%d-bit %s source stored as %d-bit integer, the default for %s, "
+            "with triangular high-pass dither"
+            % (info.bits, "float" if info.is_float else "integer", bits, codec)
+        )
+    elif dither:
         messages.append("reduced %d-bit source to %d-bit integer with triangular high-pass dither"
                         % (info.bits, bits))
     if source_over_scale and sample_format != "flt":
@@ -502,6 +605,18 @@ def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
 
     output.parent.mkdir(parents=True, exist_ok=True)
     command = _base_command(ffmpeg, master) + ["-af", filter_chain, "-c:a", encoder]
+    block = _block_samples(codec, rate, len(target_channels))
+    if block is not None:
+        command += ["-frame_size", str(block)]
+    if _alac_short_tail(codec, len(target_channels), end - start):
+        # The range could not grow (see widen_range). Level 0 stores every
+        # frame verbatim, which the encoder sizes correctly.
+        command += ["-compression_level", "0"]
+        notes.append(
+            "stored as uncompressed ALAC: ffmpeg's ALAC encoder cannot compress a "
+            "multichannel file that ends on a frame of fewer than %d samples"
+            % _ALAC_SHORT_FRAME
+        )
     if codec == "opus" and encoder == "libopus" and len(target_channels) > 2:
         # Without an explicit family, libopus 5.0/6.1 uses a different input
         # order and moves FC/surrounds to the wrong decoded positions.
@@ -533,10 +648,7 @@ def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
     command += ["-f", spec.muxer, "-y", str(output)]
     result = _run(command)
     if result.returncode:
-        try:
-            output.unlink()
-        except FileNotFoundError:
-            pass
+        _discard(output)
         message = _tail(result.stderr)
         if "channel layout" in message.lower() or "channel count" in message.lower():
             alternatives = _alternatives(ffmpeg, target_layout, len(target_channels), codec)
@@ -545,7 +657,63 @@ def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
                 codec, target_layout, suffix, message))
         raise contracts.CaptureFailed("ffmpeg could not encode %s: %s" % (output, message))
 
-    actual = probe(output)
+    try:
+        actual, samples = _verify(
+            ffmpeg, master, output, spec, codec, encoder, info, start, end,
+            target_channels, rate, bits, sample_format, filter_chain, messages,
+        )
+    except BaseException:
+        # A file that failed its check must not be mistaken for a capture.
+        _discard(output)
+        raise
+    for message in messages:
+        warnings.warn("%s: %s" % (output, message), RuntimeWarning)
+    return EncodeResult(
+        codec, encoder, spec.muxer, actual.layout, actual.rate, bits, samples,
+        samples / float(actual.rate), end - start, info.rate, tuple(messages),
+        tuple(notes),
+    )
+
+
+def _discard(path: Path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _verify(ffmpeg: str, master: Path, output: Path, spec: CodecSpec, codec: str,
+            encoder: str, info: StreamInfo, start: int, end: int,
+            target_channels: Tuple[str, ...], rate: int, bits: Optional[int],
+            sample_format: Optional[str], filter_chain: str,
+            messages: List[str]) -> Tuple[StreamInfo, int]:
+    """Read the encoded file back: what it declares and how many samples it holds.
+
+    Lossless files are compared sample for sample with the cut they were made
+    from. Appends to `messages` what the reader should be warned about.
+    """
+    target_layout = formats.layout_name(target_channels)
+    # What was just written is known, so reading it back does not depend on
+    # ffmpeg guessing the format of a headerless stream.
+    demuxer = spec.muxer if spec.muxer in _HEADERLESS else None
+    try:
+        actual = probe(output, demuxer)
+    except contracts.TargetNotFound as exc:
+        raise contracts.CaptureFailed("cannot read back the encoded file: %s" % exc) from exc
+    if demuxer is not None:
+        try:
+            guessed = probe(output)
+            recognised = (guessed.channels, guessed.rate) == (actual.channels, actual.rate)
+        except contracts.AfdError:
+            recognised = False
+        if not recognised:
+            # A single frame of raw (E-)AC-3 can be too little for detection
+            # by content, which is all a headerless file offers.
+            messages.append(
+                "the %s file is too short (%d samples) to be recognised without "
+                "naming its format; ffmpeg reads it with -f %s"
+                % (codec, end - start, demuxer)
+            )
     if spec.lossless and actual.bits != bits:
         raise contracts.UsageError(
             "ffmpeg encoder %r stored %d bits instead of the requested %d; "
@@ -582,7 +750,7 @@ def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
                 % (expected, samples)
             )
     else:
-        samples = _count_decoded(ffmpeg, output, len(target_channels))
+        samples = _count_decoded(ffmpeg, output, len(target_channels), demuxer)
         expected = end - start
         if rate != info.rate:
             expected = int(round(expected * rate / float(info.rate)))
@@ -594,12 +762,15 @@ def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
                 "lossy duration verification failed: expected about %d samples, decoded %d"
                 % (expected, samples)
             )
-    for message in messages:
-        warnings.warn("%s: %s" % (output, message), RuntimeWarning)
-    return EncodeResult(
-        codec, encoder, spec.muxer, actual.layout, actual.rate, bits, samples,
-        samples / float(actual.rate), end - start, info.rate, tuple(messages),
-    )
+        if not samples:
+            # ffmpeg 6.0 and older give back nothing at all from an AAC file
+            # holding less than about a millisecond (measured: up to 25
+            # samples at 48 kHz).
+            raise contracts.CaptureFailed(
+                "the %s file decodes to no audio: %d samples are too few for this ffmpeg "
+                "to store in %s" % (codec, end - start, spec.muxer)
+            )
+    return actual, samples
 
 
 def file_digest(path: Path) -> str:

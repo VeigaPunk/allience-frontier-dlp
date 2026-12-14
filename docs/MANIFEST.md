@@ -96,7 +96,25 @@ correlated material as duplicates.
 | `source_samples` | integer | Pre-encode frames in the padded trim range, before any lossy-codec rate conversion. |
 | `source_rate` | integer | Master sample rate in Hz. |
 | `select` | object or `null` | The channel selection that was asked for and what became of it; `null` when `PostOptions.select` was not set. See below. |
-| `warnings` | array of strings | Rate conversion, dither, over-full-scale input, downmix clipping and a selection that was not applied. The same warnings are emitted through Python's `warnings` module. |
+| `warnings` | array of strings | Where the file deviates from what was asked for, or signal was lost. Each is also raised as a Python `RuntimeWarning` prefixed with the output path. See below. |
+| `notes` | array of strings | Choices made by default and other facts worth knowing that are neither a deviation nor a loss. Never raised as warnings. See below. |
+
+A warning is one of:
+
+- a sample-rate conversion forced by a lossy codec (`opus supports only fixed sample rates; resampled 44100 Hz to 48000 Hz`);
+- a bit depth, asked for with `bits`, lower than the source's (`reduced 32-bit source to 16-bit integer with triangular high-pass dither`);
+- samples over full scale that an integer codec clips, with their count;
+- a downmix that exceeds full scale;
+- a selection that was not applied, naming the channels that carried signal;
+- a raw AC-3 or E-AC-3 file too short to be recognised by content (see the codec notes).
+
+A note is one of:
+
+- the default bit depth being lower than the source's, which is every float capture written
+  as FLAC or ALAC (`32-bit float source stored as 24-bit integer, the default for flac, with
+  triangular high-pass dither`);
+- a few more samples of padding than `pad_s`, or an uncompressed ALAC file, where FFmpeg's ALAC
+  encoder cannot write the requested length (see the codec notes).
 
 `select` records a request to keep only one layout's channels of a wider master, for example
 the 5.1(side) program inside a 7.1 capture:
@@ -115,11 +133,20 @@ from its own program range, so one section with a stray rear effect stays wide w
 are narrowed. `select` cannot be combined with `fold` or `downmix`; selecting the master's own
 layout changes nothing and is recorded as applied.
 
-Lossless outputs are decoded and compared frame-for-frame with an independently generated PCM
+Every output is read back before `process()` returns, and a file that fails the check is
+removed. Lossless outputs are decoded and compared frame-for-frame with an independently generated PCM
 reference at the stated output depth. The check also verifies channel positions, layout, rate
 and exact duration. Dither uses FFmpeg bit-exact mode so this remains an equality check, not a
 tolerance check. Lossy outputs are checked for layout, rate and plausible duration after codec
 padding; their `samples` and `duration` describe the decoded file, not the source trim range.
+
+## Inputs that cannot be processed
+
+`analyze()` and `process()` raise `TargetNotFound` (exit code 6), naming the file, when the
+path does not exist, is not a file, or holds no audio stream FFmpeg can decode: a text file, a
+video without sound. A file whose audio stream is there but on which FFmpeg then fails raises
+`CaptureFailed`; a master in which every sample is below the threshold raises `TargetNotFound`
+with the threshold in the message.
 
 ## Codec and container capabilities
 
@@ -145,9 +172,29 @@ unknown, so with it a master is taken to have FFmpeg's default layout for its ch
 | `ac3` | `ac3` / raw AC-3 / `.ac3` | Mono through 5.1 in the encoder's listed AC-3 layouts; no 6.1/7.1 | Lossy float at 32000, 44100 or 48000 Hz; nearest supported rate with a warning otherwise. | AC-3 has no back-versus-side surround mask: FFmpeg decodes ordinary 5.1 as 5.1(side). Raw frames can pad the ending; no silent remix substitutes for an unsupported layout. |
 | `eac3` | `eac3` / raw E-AC-3 / `.eac3` | Mono through 5.1 in this FFmpeg encoder (no 7.1 extension) | Same rates and conversion rule as AC-3. | The same back/side decoder alias applies. Raw-frame padding is included in measured output `samples`. |
 
+### Frames and blocks
+
+The master's container decides in what pieces its audio arrives: FFmpeg reads a capture master
+(CAF) in packets of at most 4096 bytes, which is 128 frames of 7.1 float, and a WAV in packets
+of 4096 frames. A sample-accurate cut starts inside a packet, so the first piece after it has
+some arbitrary short length, and so has the last. None of that reaches the output: the cut is
+regrouped into frames of 4096 samples before anything else, so the same samples give the same
+file whatever held them, dither included.
+
+| Codec | Frame or block | What a short first or last piece does |
+| --- | --- | --- |
+| `wav` | none | Nothing; PCM has no frames. |
+| `flac` | 4608 samples at 44.1 and 48 kHz (576 at 8 kHz, 8192 at 96 kHz, 16384 at 192 kHz): the largest standard FLAC block within 105 ms | The encoder takes a preset block size, and recent FFmpeg presets the length of the first frame it delivers: a real capture came out in 95-sample blocks. The size is now always given explicitly. A short last block is ordinary FLAC. |
+| `wavpack` | half a second, halved until block × channels ≤ 150000 samples: 24000 for stereo and 5.1 at 48 kHz, 12000 for 7.1 | Same preset; below 128 samples the encoder refused (`invalid block size`). The size is now always given explicitly. A short last block is ordinary WavPack. |
+| `alac` | 4096, fixed by the encoder | FFmpeg regroups. With more than two channels its encoder aborts on a final frame of one or two samples. A length that would end on fewer than eight samples gets that many more samples of trailing (else leading) padding from the master; when the master has none to give (`trim=false`, or a program that fills the file), the file is stored as uncompressed ALAC instead. Either is recorded in `notes`. |
+| `aac` | 1024, fixed | FFmpeg regroups and pads the last frame; the MP4 edit list removes priming and padding, so the decoded length is exact. FFmpeg 6.0 and older keep the padding (whole frames) and decode nothing from a program of less than about a millisecond; such a file is refused with `CaptureFailed` and removed. |
+| `opus` | 960 (20 ms), fixed | FFmpeg regroups and pads; pre-skip and the final granule position make the decoded length exact. |
+| `ac3`, `eac3` | 1536, fixed | FFmpeg regroups and pads the last frame with silence, and the encoder delays the signal by 256 samples. A raw stream has no header to undo either, so the decoded file is up to 1535 samples longer and 256 samples late. A file of a single frame can be too little for FFmpeg to recognise the format by content; it is then verified with the format named and a warning says so. |
+
 For lossless integer codecs, explicitly increasing `bits` zero-extends the source; it does not
 invent precision. Reducing integer precision or converting float to a narrower integer depth
-uses high-pass triangular dither and is reported. WAV and WavPack preserve float32 by default,
+uses high-pass triangular dither and is reported: as a warning when `bits` asked for it, as a
+note when it is the codec's default. WAV and WavPack preserve float32 by default,
 including legal floating-point values above 1.0. Integer formats clip such values; the manifest
 reports their count before encoding. Select and fold extract channels with `pan` without mixing;
 select keeps a layout the caller names, fold keeps whichever channels are active. Downmix is
