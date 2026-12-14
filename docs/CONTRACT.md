@@ -7,7 +7,8 @@ ffmpeg, trims the silence around the program and writes a lossless file that kee
 channel layout, plus a manifest describing how the sound is distributed across the channels.
 
 Linux, PipeWire (through `pipewire-pulse`) or PulseAudio. Python 3.9+, standard library only.
-External tools: `ffmpeg`, `ffprobe`, `pactl`; optional `parec`, `pw-record`, `playerctl`.
+External tools: `ffmpeg`, `ffprobe`, `pactl`; optional `parec`, `pw-record`, `pw-dump`, `pw-cli`,
+`pw-metadata`, `notify-send`.
 
 ## Pipeline
 
@@ -51,13 +52,18 @@ def state() -> str            # "active" | "inactive" | "stale"
   works from the journal and from the modules still loaded, so it cleans up after a crash.
 - The capture sink is named `capture_sink_name()`.
 - No server-side mixing of the captured program. In `isolate` mode the capture sink has the
-  channel map and rate of the stream it receives. In `system` and `exec` mode, where the program
-  is not known when the sink is created, the sink is 7.1 with channel mixing off, so every
-  channel of a program up to 7.1 lands unmixed on its own position and the rest stay silent;
-  `Tap.streams()` then tells the caller which channels the program really has. A stereo program
-  is never widened into synthetic centre, LFE or rear channels, a 5.1 or 7.1 program is never
-  folded down. Where a server cannot guarantee that (PulseAudio remixes by itself), the tap
-  says so in `Tap.warnings`.
+  channel map of the stream it receives and the rate the server carries that stream at. In
+  `system` and `exec` mode, where the program is not known when the sink is created, the sink
+  is 7.1, so every channel of a program up to 7.1 lands on its own position and the rest stay
+  silent; `Tap.streams()` then tells the caller which channels the program really has. PipeWire
+  mixes inside each stream's own node, so afd switches upmixing off on every captured stream
+  narrower than the sink, journaled and restored like every other change. A stereo program is
+  never widened into synthetic centre, LFE or rear channels, a 5.1 or 7.1 program is never
+  folded down. Where that cannot be guaranteed (PulseAudio remixes by itself; a stream wider
+  than the sink; a stream that started upmixed on the sink), the tap says so in `Tap.warnings`.
+- `Tap.streams()` reports every stream that played into the tapped sink, including streams
+  that ended before it is called. `Tap.warnings` grows while the tap is open: read it after
+  `close()`.
 
 ### `afd.capture` — recording
 
@@ -69,11 +75,15 @@ def record(request: CaptureRequest, stop: threading.Event,
 
 - `record` blocks until `stop` is set, `duration_s` elapses, `stop_after_silence_s` of silence
   follows audio, or the source disappears. It always finalizes the master before returning.
-- The master is lossless, holds every captured sample in the captured format, declares the true
-  channel layout, and stays readable if the recorder is killed.
-- The recorder asks the server for `request.spec` and `request.channels` exactly. A backend that
-  cannot do that for a given layout is not chosen by `auto` (see
-  `formats.ffmpeg_pulse_is_faithful`).
+- The master is a CAF file (`.caf`): lossless, holding every captured sample in the captured
+  format, declaring the true channel layout, without a size limit, and readable if the recorder
+  is killed.
+- `on_progress` is called as soon as the first captured frame is metered, then about once a
+  second. A caller that starts the program itself (`afd run`) waits for that first call.
+- The recorder asks the server for exactly `request.channels` by name and stores them in
+  ffmpeg's native order, reported as `CaptureResult.channels`; `s24-32le` is captured as
+  `s32le`, reported in `CaptureResult.spec`. A backend that cannot get those channels unmixed
+  is not chosen by `auto` and is refused when forced.
 - `CaptureFailed` when the recorder cannot start or dies; `MissingDependency` when no backend
   is usable.
 
@@ -94,7 +104,10 @@ def process(master: Path, out: Path, options: PostOptions,
   when the codec cannot hold it.
 - `select` keeps exactly the named layout's channels, which must be a subset of the master's,
   and mixes nothing. A channel it would drop that carries signal is kept instead: the output
-  then has the master's full layout and a warning says why.
+  then has the master's full layout and a warning says why. With `split`, each output decides
+  from its own program range.
+- When `process` fails it removes the audio files it wrote, so no file is left without a
+  manifest.
 - `context` carries the `source` and `capture` sections of the manifest; `process` adds `trim`,
   `analysis` and `output` and writes `<output>.json` (schema in docs/MANIFEST.md).
 
@@ -107,6 +120,7 @@ afd start [TARGET] [OPTIONS] [-o OUT]       same as record, in the background
 afd stop                                    finish the background capture; repairs leftovers
 afd toggle [TARGET] [OPTIONS]               stop if active, start otherwise
 afd status [--json]                         active | inactive | stale
+afd doctor                                  toolchain, audio server, what is missing
 afd devices [--json]                        sinks and playback streams with their layouts
 afd analyze FILE [--json]                   channel distribution, loudness, silence
 afd trim FILE [-o OUT] [POST OPTIONS]       post-process an existing audio file
@@ -130,8 +144,10 @@ plain `KEY=VALUE` read as data, overridden by `AFD_*` environment variables.
   `python3 -m unittest discover -s tests -t .` from the repository root.
 - Hermetic by default. Tests that need an audio server run only with `AFD_LIVE=1`.
 - Live tests use null sinks only, set `AFD_SINK_NAME` and `AFD_RUNTIME_DIR` to values of their
-  own, never change the default sink or source, never move a stream they did not start, and
-  unload every module they loaded.
+  own, never move a stream they did not start, and unload every module they loaded. On the
+  session's own audio server they never change the default sink or source; tests that must
+  (`--system`) run on a private server they start themselves.
+- Temporary files go under `tests.scratch.scratch_root(name)`.
 - No media files in the repository. Tests synthesize their signals with ffmpeg `lavfi`.
 
 ## Acceptance gates

@@ -66,7 +66,10 @@ FFMPEG_DEFAULT_LAYOUT: Dict[int, str] = {
 
 # libpulse PA_CHANNEL_MAP_WAVEEX: the map a client gets when it asks for N channels without
 # naming them. ffmpeg's pulse input device does exactly that. Counts missing here are padded
-# with aux positions by libpulse and carry no usable layout.
+# with aux positions and carry no usable layout. From eight channels on the map depends on
+# the libpulse release (17 ends eight channels in side-left/side-right, older ones in the two
+# front-of-center positions): this is the older table, so nothing above 5.1 is trusted from
+# it. Code that can ask the installed libpulse does that instead.
 _WAVEEX_ORDER = (
     "front-left", "front-right", "front-center", "lfe", "rear-left", "rear-right",
     "front-left-of-center", "front-right-of-center", "rear-center", "side-left", "side-right",
@@ -146,9 +149,10 @@ def waveex_pulse_map(count: int) -> Optional[Tuple[str, ...]]:
 def ffmpeg_pulse_is_faithful(channels: Sequence[str]) -> bool:
     """Whether `ffmpeg -f pulse -channels N` records these channels unmixed and labels them right.
 
-    ffmpeg's pulse input names no channels: libpulse hands it the WAVEEX map for N and ffmpeg
-    labels the result with its own default layout for N. Only where both equal `channels` does
-    the server skip remixing and the file carry the true layout (mono, stereo, 5.1 back).
+    A conservative answer for when the installed libpulse cannot be asked. ffmpeg's pulse input
+    names no channels: libpulse hands it the WAVEEX map for N and ffmpeg labels the result with
+    its own default layout for N. Only where both equal `channels` in every libpulse release
+    does the server skip remixing and the stream carry the true layout (mono, stereo, 5.1 back).
     """
     wanted = tuple(channels)
     count = len(wanted)
