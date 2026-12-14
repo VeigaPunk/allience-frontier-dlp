@@ -1,0 +1,28 @@
+# Media never belongs in this repo
+*.mp4
+*.mkv
+*.mka
+*.webm
+*.mov
+*.m4a
+*.mp3
+*.opus
+*.ogg
+*.wav
+*.w64
+*.wv
+*.flac
+*.aac
+*.ac3
+*.eac3
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+/build/
+/dist/
+.venv/
+# Scratch
+*.log
+*.raw
+/.tower/
