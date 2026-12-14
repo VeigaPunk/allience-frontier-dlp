@@ -124,6 +124,11 @@ class TapRequest:
     isolate  move the streams matching `selectors` onto a capture sink shaped like them.
     system   make the capture sink the default sink and move every stream onto it.
     exec     create the capture sink only; the caller starts a program that plays into it.
+
+    In system and exec mode the program's shape is not known when the sink is created. With
+    `layout=None` the sink is then made wide enough for any program (7.1) with channel mixing
+    off where the server allows it, so `Tap.channels` can hold more channels than the program
+    uses; `Tap.streams()` reports the real shapes.
     """
     mode: str = "monitor"
     sink: Optional[str] = None         # monitor: sink to tap. Others: where `listen` plays. None = default sink
@@ -150,6 +155,7 @@ class Tap(Protocol):
     spec: SampleSpec                   # request exactly this and the server converts nothing
     channels: Tuple[str, ...]          # ffmpeg channel names in `source` order
     sink_name: Optional[str]           # capture sink programs may play into; None in monitor mode
+    warnings: Tuple[str, ...]          # what may have degraded the capture, in user terms
 
     def streams(self) -> Tuple[Stream, ...]:
         """Every stream captured so far, first seen first."""
@@ -215,6 +221,7 @@ class PostOptions:
     codec: str = "flac"                # flac | wav | wavpack | alac | opus | aac | eac3 | ac3
     bits: Optional[int] = None         # 16 | 24 | 32; None = the most the codec keeps of the capture
     bitrate: Optional[str] = None      # lossy codecs only
+    select: Optional[str] = None       # keep only this layout's channels, unmixed; a subset of the master's
     fold: bool = False                 # drop channels that stayed silent
     downmix: Optional[str] = None      # mix down to this layout
     manifest: bool = True
