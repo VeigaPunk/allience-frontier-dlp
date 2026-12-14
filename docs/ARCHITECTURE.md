@@ -5,7 +5,8 @@ PulseAudio server, records the tap losslessly, restores the server, and turns th
 into a trimmed file with the program's channel layout and a manifest.
 
 Python 3.9+, standard library only. The audio work is done by external processes: `ffmpeg`,
-`ffprobe` and `pactl` are required, `parec`, `pw-record` and `playerctl` optional. The binding
+`ffprobe` and `pactl` are required; `parec`, `pw-record`, `pw-dump`, `pw-cli`, `pw-metadata`
+and `notify-send` are used when they are installed. The binding
 description of the package interfaces is [`CONTRACT.md`](CONTRACT.md); this document explains
 how the pieces fit and what the command-line layer adds. What `afd` cannot do is in
 [`LIMITATIONS.md`](LIMITATIONS.md).
@@ -44,6 +45,64 @@ exit codes, and three lookups: `runtime_dir()`, `capture_sink_name()` and `tool(
 formats, and `ffmpeg_pulse_is_faithful()`, which says whether ffmpeg's pulse input can record a
 given layout unmixed and label it correctly.
 
+## The three packages
+
+**`afd.server`** talks to the server through `pactl` and is the only code that changes it.
+
+- A monitor tap records `<sink>.monitor` and changes nothing.
+- An `isolate` tap loads a null sink with the channel map of the widest matching stream and
+  moves the matching streams onto it; a watcher on `pactl subscribe` takes streams that start
+  matching later.
+- A `system` or `exec` tap loads the sink before any program is known. On PipeWire it is 7.1.
+  PipeWire converts channels inside each stream's own node, so the tap switches upmixing off
+  (through `pw-dump` and `pw-cli`) on every captured stream narrower than the sink and
+  journals that like every other change.
+- The sink runs at the rate the server carries the program at. PipeWire resamples a stream to
+  the graph's rate before it reaches any sink, so the sink follows the graph (read through
+  `pw-metadata`) unless the stream's rate is one the graph may switch to.
+- On PipeWire the tap is 32-bit float, the format of the graph. On PulseAudio it keeps the
+  sink's or the stream's own format, and, because PulseAudio always remixes a stream to its
+  sink, a `system` tap follows the default sink's layout and an `exec` tap is stereo.
+- With `listen`, `module-loopback` plays the capture sink's monitor on the user's output.
+- Every change is written to the journal before it is made. `Tap.close()` and `repair()` move
+  streams back by sink name, restore the default sink, switch upmixing back on, and unload only
+  modules whose name and arguments are afd's. `repair()` needs only the journal and the list
+  of loaded modules.
+- Whatever the tap could not prevent — a resampled stream, a stream with channels the sink
+  lacks, a mono stream on a wide sink, a stream that started upmixed, a muted or attenuated
+  stream — is collected in `Tap.warnings` until the tap is closed.
+
+**`afd.capture`** records a source into the master.
+
+- The master is a CAF file: uncompressed PCM in the captured format, without a size limit,
+  with the channel layout in its header. afd writes the header itself and ffmpeg appends the
+  samples, so the file is readable at every moment, also after the recorder was killed.
+- Backends, in the order `auto` tries them: `ffmpeg-pulse` (ffmpeg's pulse input), `parec`,
+  `pw-record`; the latter two pipe raw samples into ffmpeg. ffmpeg's pulse input cannot name
+  channels: libpulse gives it a default map for the channel count, and the backend is used
+  only when that map — asked from the installed libpulse — is exactly the requested channels.
+  `parec` and `pw-record` request each channel by name and serve every other layout.
+  `pw-record` is not used for packed 24-bit samples. A forced backend that would get the
+  channels remixed is refused.
+- The same ffmpeg process meters the signal, which gives the progress reports, the silence
+  stop, and the warnings about discontinuities, a capture that falls behind real time, and a
+  signal at or above full scale. The recorder's processes run in their own session and end
+  with afd; only the stop event ends a recording.
+
+**`afd.post`** turns a master, or any audio file, into the output.
+
+- One survey of the file finds the program sections sample by sample; trimming cuts at sample
+  indexes, never at container timestamps.
+- `select` and `fold` extract channels in the master's order, `downmix` is the only mix. A
+  selection gives way to the signal: one active channel outside it keeps the full layout.
+- Each codec's limits (layouts, bit depths, rates) are checked before encoding; what a codec
+  cannot hold is refused, not remixed. Lossless outputs are decoded again and compared with
+  the source range sample for sample.
+- The analysis — per-channel peak, RMS, activity and energy share, effective layout, duplicated
+  channels, loudness, sections — is returned with each output and written into the manifest
+  ([`MANIFEST.md`](MANIFEST.md)). Conversions are reported as `RuntimeWarning`s and in the
+  manifest.
+
 ## One capture
 
 ```mermaid
@@ -69,30 +128,46 @@ around it:
 
 - **Routing is restored on every way out.** `Tap.close()` runs in a `finally` block, before
   post-processing, after an exception in the recorder, and after a signal.
-- **Signals.** The first `SIGINT`, `SIGTERM` or `SIGHUP` sets the recorder's stop event; the
-  capture finishes and the file is written. A second `SIGINT` aborts: the tap is still closed,
-  the master is kept, nothing is encoded.
-- **The master survives everything but success.** It is written into the runtime directory as
-  `master-<id>.caf` and deleted only after `process` returned, unless `--keep-master` is given.
-  Whenever a capture does not finish, the path of its master is reported.
+- **Signals** (`SIGINT`, `SIGTERM`, `SIGHUP`) depend on the phase. While the tap is still
+  opening — waiting for a stream with `--wait`, for example — a signal ends the capture at
+  once; nothing was recorded. While recording, the first signal sets the recorder's stop event:
+  the capture finishes and the file is written. A second `SIGINT` aborts: the tap is still
+  closed, the master is kept, nothing is encoded. While routing is being restored, signals are
+  ignored.
+- **The master is next to the output and survives everything but success.** It is recorded
+  into the directory the output goes to, as `afd-master-<date>-<time>-<id>.caf`: an hour of
+  the 7.1 sink is 5.5 GB, which belongs on the output's file system and not in the runtime
+  directory, which most systems keep in memory. It is deleted only after `process` returned,
+  unless `--keep-master` is given. Whenever a capture does not finish, the path of its master
+  is reported together with the `afd trim` command that finishes it.
 - **Nothing is overwritten.** A file named with `-o` that exists is refused before the tap is
   opened. A generated name that is taken gets a numeric suffix, because refusing it would
   strand a finished recording.
+- **Contradictions are refused before recording**: `--select` with `--fold` or `--downmix`,
+  `--fold` with `--downmix`, `--split` with `--no-trim`, and a `--select` naming a channel
+  the tap does not have.
 - **One capture per runtime directory.** The runner holds `cli-capture.lock` (a `flock`) from
   before `open_tap` until after `Tap.close()`; a second capture fails with `Busy` (exit 75)
   before it touches the server. The kernel releases the lock when its holder dies. It is not
   held during post-processing: a new capture may start while the previous one is encoded.
 - **Warnings travel.** `Tap.warnings`, `CaptureResult.warnings`, `RestoreReport.warnings` and
-  the `RuntimeWarning`s raised by post-processing are printed as plain lines as they become
-  known, returned in the `--json` document, and — for the tap and the recorder — passed to
-  post-processing in the manifest context.
+  the `RuntimeWarning`s raised by post-processing are printed as plain lines, returned in the
+  `--json` document, and — for the tap and the recorder — passed to post-processing in the
+  manifest context. The tap's streams and warnings are read after `Tap.close()`, when they
+  are complete.
 
 ### The program started by `afd run`
 
-`afd run -- CMD` opens an `exec` tap and starts `CMD` with `PULSE_SINK` set to
-`Tap.sink_name`. `CMD` is started when the recorder first reports progress (or after five
-seconds without a report): what a program plays before the recorder is attached to the sink
-would be lost. When `CMD` exits, the stop event is set and its exit status goes into the
+`afd run -- CMD` opens an `exec` tap and starts `CMD` with `PULSE_SINK` and `PIPEWIRE_NODE`
+set to `Tap.sink_name`: the first routes a client of the PulseAudio protocol, the second one
+that talks to PipeWire directly (mpv, SDL, the PipeWire ALSA plugin) and ignores the first.
+`CMD` is started when the recorder first reports progress, which it does as soon as the first
+captured frame is metered (or after five seconds without a report): what a program plays
+before the recorder is attached to the sink would be lost. After that report, and again after
+`CMD` exited, the runner lets `min_silence_s` plus a margin pass before it goes on. Trimming
+only removes a silence of at least `min_silence_s`; a shorter lead-in or tail would stay in
+the file as if it were program, and the tail also gives what `CMD` handed to the server just
+before it exited time to arrive. When `CMD` exits, the stop event is set and its exit status goes into the
 summary. `CMD` runs in its own session; when the capture ends first, its process group gets
 `SIGTERM` and then `SIGKILL`, and the parent-death signal ends it if `afd` itself is killed.
 
@@ -105,12 +180,13 @@ mixing off, and `Tap.channels` — and with it the master — can hold more chan
 program.
 
 After such a capture the runner takes the channels of every stream the tap reports
-(`Tap.streams()`), forms their union in the master's channel order, and, when that is fewer
-channels than the master has, passes the layout as `PostOptions.select`. Post-processing then
-keeps exactly those channels, unmixed; a channel it would drop that carries signal is kept,
-with a warning. Nothing is selected when the user decided the channels (`--layout`, `--fold`,
-`--downmix`, or `--select` itself), when the tap saw no stream, or when a stream's channels
-are unknown or not part of the master.
+(`Tap.streams()`, which includes streams that already ended), forms their union in the
+master's channel order, and, when that is fewer channels than the master has, passes the
+layout as `PostOptions.select`. A mono stream counts as `FL+FR`: that is where the server
+plays it on a wide sink. Post-processing then keeps exactly those channels, unmixed; a channel
+it would leave out that carries signal is kept, with a warning. Nothing is selected when the
+user decided the channels (`--layout`, `--fold`, `--downmix`, or `--select` itself), when the
+tap saw no stream, or when a stream's channels are unknown or not part of the master.
 
 ### What the manifest is told
 
@@ -133,7 +209,7 @@ directory:
 | --- | --- |
 | `session.lock` | `flock` held by `start`, `stop` and `toggle` for the length of one transition. Held by another: `Busy`, exit 75. |
 | `session.json` | The running worker: session id, pid, the process start time, arguments, result and log paths. |
-| `ready-<id>` | Created by the worker once its tap is open. |
+| `ready-<id>` | Written by the worker once its tap is open; holds the path of the master. |
 | `result-<id>.json` | The capture summary (the `--json` document) plus status, exit code and message, written by the worker when it ends. |
 | `worker-<id>.log` | The worker's output. |
 
@@ -155,9 +231,11 @@ stateDiagram-v2
   error and its exit code. Otherwise `start` reports `recording` when the tap is open, or
   `starting` when the worker is still waiting for its target (`--wait`).
 - **`stop`** sends the worker `SIGTERM`, which is the clean stop of a capture, waits for the
-  result file and prints the path of every file written. When the worker is gone without a
-  result it calls `afd.server.repair()` and prints `repaired`. Without any session it reports
-  `NotActive` (exit 3), or repairs when the server still holds leftovers.
+  result file and prints the path of every file written. A worker that was still waiting for
+  its target ends at once and `stop` reports that nothing was recorded. When the worker is
+  gone without a result, `stop` calls `afd.server.repair()`, prints `repaired`, and names the
+  master the dead worker left behind. Without any session it reports `NotActive` (exit 3), or
+  repairs when the server still holds leftovers.
 - **`toggle`** is `stop` when a worker is alive and `start` otherwise, under one lock.
 - **`status`** prints `active` (a worker or a foreground capture is running), `stale` (a
   session whose worker is gone, or leftovers on the server) or `inactive`, and exits 0 only
@@ -201,17 +279,20 @@ other exception becomes one line and exit code 1, with a traceback only under `-
 
 ## Tests
 
-`python3 -m unittest discover -s tests -t .` runs the hermetic suite. The command-line tests
+`python3 -m unittest discover -s tests -t .` runs the hermetic suite; temporary files go under
+`tests.scratch.scratch_root()`. Each package has its own tests against mock tools and
+synthesized signals (`tests/server`, `tests/capture`, `tests/post`). The command-line tests
 (`tests/cli/`) inject in-memory stand-ins for the three packages through `sys.modules` and
 drive the real parser, runner and session code: option mapping, configuration precedence,
-output naming, the order of a capture and the restore on every way out, signals, the `run`
-program's lifecycle, channel selection, warnings, the session state machine and its locks,
-exit codes and the `--json` documents.
+output naming, the order of a capture and the restore on every way out, signals in each
+phase, the `run` program's lifecycle, channel selection, warnings, the session state machine
+and its locks, exit codes and the `--json` documents.
 
 `tests/integration/` holds the end-to-end tests for gates G2 to G6, run with `AFD_LIVE=1`.
 They start a PipeWire graph of their own in a private runtime directory — no hardware, no
 session bus — play one tone per channel with known silence around it, capture it through the
 real `afd` command in every mode, and check the file (layout, each tone on its own channel,
 the program sample for sample), the manifest, and the server's modules, sinks, default sink
-and stream placement before and after, including after a killed worker. With
-`AFD_LIVE_SERVER=session` they run on the caller's own server under the rules of the contract.
+and stream placement before and after, including after a killed worker and after `Ctrl-C` in
+a terminal. With `AFD_LIVE_SERVER=session` they run on the caller's own server under the
+rules of the contract.
