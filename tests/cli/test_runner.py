@@ -269,6 +269,10 @@ class _RunnerTestCase(unittest.TestCase):
             self._saved_env[key] = os.environ.get(key, _MISSING)
             os.environ[key] = value
         self._saved_handlers = {signum: signal.getsignal(signum) for signum in SIGNALS}
+        # Tests that start a command do not wait out the silence recorded around it.
+        margin = mock.patch.object(runner, "_EDGE_MARGIN_S", 0.0)
+        margin.start()
+        self.addCleanup(margin.stop)
         self._saved_modules = {name: sys.modules.get(name, _MISSING) for name in MODULE_NAMES}
         self._saved_attrs = {name: getattr(afd, name, _MISSING) for name in PACKAGE_NAMES}
         self._child_pids: List[int] = []
@@ -300,7 +304,7 @@ class _RunnerTestCase(unittest.TestCase):
             "backend": "auto",
             "duration_s": None,
             "stop_after_silence_s": None,
-            "post": PostOptions(trim=True, codec="flac", bits=24),
+            "post": PostOptions(trim=True, codec="flac", bits=24, min_silence_s=0.0),
             "silence_threshold_db": -80.0,
             "output": str(self.scratch / "dest" / "take"),
             "keep_master": False,
@@ -841,6 +845,41 @@ class RunnerCommandTests(_RunnerTestCase):
 
         self._wait_pid_file(pid_file)
         self.assertEqual(summary.command_exit_status, 0)
+
+    def test_silence_longer_than_trimming_needs_is_recorded_around_the_command(self) -> None:
+        fakes = self._new_fakes()
+        fakes.report_progress_first = False
+        pid_file = self.scratch / "edges.pid"
+        times: Dict[str, float] = {}
+
+        def recorder(
+            request: CaptureRequest,
+            stop: threading.Event,
+            on_progress: Optional[Any],
+        ) -> CaptureResult:
+            times["recording"] = time.monotonic()
+            on_progress(Progress(elapsed_s=0.0, heard_audio=False, silent_for_s=0.0))
+            while not pid_file.exists():
+                time.sleep(0.005)
+            times["started"] = time.monotonic()
+            pid = self._wait_pid_file(pid_file)
+            while Path("/proc/%d" % pid).exists() and not stop.is_set():
+                time.sleep(0.005)
+            times["exited"] = time.monotonic()
+            if not stop.wait(10.0):
+                self.fail("the capture was not stopped after the command exited")
+            times["stopped"] = time.monotonic()
+            return fakes.result(request)
+
+        fakes.record_hook = recorder
+        # Trimming removes a silence only from 0.2 s on: a shorter lead-in or tail would be
+        # kept in the file as part of the program.
+        options = self._make_options(post=PostOptions(min_silence_s=0.2))
+        with _fake_packages(fakes), mock.patch.object(runner, "_EDGE_MARGIN_S", 0.1):
+            runner.run_capture(options, command=self._pid_reporter(pid_file))
+
+        self.assertGreaterEqual(times["started"] - times["recording"], 0.3)
+        self.assertGreaterEqual(times["stopped"] - times["exited"], 0.25)
 
     def test_missing_command_fails_before_the_server_is_touched(self) -> None:
         fakes = self._new_fakes()

@@ -317,16 +317,20 @@ def program_source(layout: str, lead: float, program: float, tail: float,
     )
 
 
-def player_command(source: str, layout: str, name: str, device: Optional[str]) -> List[str]:
+def player_command(source: str, layout: str, name: str, device: Optional[str],
+                   to_the_last_sample: bool = False) -> List[str]:
     """A command that plays a lavfi source as 16-bit PCM with `layout` as its channel map.
 
     `name` becomes the stream's application and media name. Without `device` the stream goes
-    where the server (or ``PULSE_SINK``) puts it.
+    where the server (or ``PULSE_SINK``) puts it. ffmpeg's own pulse output exits without
+    waiting for what it queued, which loses the end of a program that does not end in
+    silence; `to_the_last_sample` plays through pacat, which drains first.
     """
     channels = formats.layout_channels(layout)
     render = [FFMPEG, "-nostdin", "-v", "error", "-re", "-f", "lavfi", "-i", source,
               "-ar", str(RATE), "-ac", str(len(channels)), "-c:a", "pcm_s16le"]
-    if formats.LAYOUTS.get(formats.FFMPEG_DEFAULT_LAYOUT.get(len(channels), "")) == channels:
+    default_map = formats.LAYOUTS.get(formats.FFMPEG_DEFAULT_LAYOUT.get(len(channels), "")) == channels
+    if default_map and not to_the_last_sample:
         play = ["-f", "pulse", "-name", name, "-stream_name", name]
         if device:
             play.extend(["-device", device])

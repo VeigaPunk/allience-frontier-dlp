@@ -61,6 +61,12 @@ _MASTER_NAME = "afd-master-%s-%s.caf"
 # `afd run` starts its program once the recorder reports progress, or after this long.
 _RECORDER_READY_TIMEOUT_S = 5.0
 
+# `afd run` records silence before it starts its program and after the program exited. Each
+# has to be longer than the shortest silence trimming removes (`min_silence_s`), by this
+# much, or it would stay in the file as if it were program. The silence after the program also
+# lets what the program handed to the server just before it exited arrive.
+_EDGE_MARGIN_S = 0.15
+
 # Categories Python itself hides from end users by default.
 _DEVELOPER_WARNINGS = (DeprecationWarning, PendingDeprecationWarning, ImportWarning, ResourceWarning)
 
@@ -471,16 +477,19 @@ class _Command:
     """The program `afd run` plays into the capture sink.
 
     It starts only when the recorder reports progress: whatever a program plays before the
-    recorder is attached to the sink is lost. The thread that starts it also waits for it,
-    because Linux sends the parent-death signal when the starting thread ends, not the process.
+    recorder is attached to the sink is lost. `edge_s` of silence is recorded before it starts
+    and after it exited. The thread that starts it also waits for it, because Linux sends the
+    parent-death signal when the starting thread ends, not the process.
     """
 
-    def __init__(self, argv: Sequence[str], sink_name: str, stop: threading.Event) -> None:
+    def __init__(self, argv: Sequence[str], sink_name: str, stop: threading.Event, edge_s: float) -> None:
         if not sink_name:
             raise CaptureFailed("exec tap did not provide a capture sink")
         self.status: Optional[int] = None
         self.error: Optional[AfdError] = None
         self.recording = threading.Event()
+        self._edge_s = edge_s
+        self._finished = threading.Event()
         self._argv = list(argv)
         self._sink_name = sink_name
         self._stop = stop
@@ -492,6 +501,7 @@ class _Command:
 
     def _run(self) -> None:
         self.recording.wait(_RECORDER_READY_TIMEOUT_S)
+        self._finished.wait(self._edge_s)
         with self._guard:
             if self._cancelled:
                 return
@@ -501,6 +511,7 @@ class _Command:
                 self.error = exc
         if self._child is not None:
             self.status = self._child.wait()
+            self._finished.wait(self._edge_s)
         self._stop.set()
 
     def finish(self) -> None:
@@ -508,6 +519,7 @@ class _Command:
         with self._guard:
             self._cancelled = True
             child = self._child
+        self._finished.set()
         self.recording.set()
         if child is not None:
             _stop_command(child)
@@ -584,7 +596,8 @@ def run_capture(
                     )
                     progress = on_progress
                     if command is not None:
-                        program = _Command(command, tap.sink_name or "", stop_event)
+                        edge = _EDGE_MARGIN_S + (options.post.min_silence_s if options.post.trim else 0.0)
+                        program = _Command(command, tap.sink_name or "", stop_event, edge)
 
                         def progress(item: Any) -> None:
                             program.recording.set()
