@@ -14,6 +14,7 @@ import select
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -30,6 +31,7 @@ import mock_state as ms  # noqa: E402
 
 import afd.formats as formats  # noqa: E402
 import afd.server as server  # noqa: E402
+import afd.server.core as server_core  # noqa: E402
 from afd.contracts import Busy, TapRequest  # noqa: E402
 
 PACTL = MOCK_DIR / "pactl"
@@ -131,6 +133,10 @@ class ServerLifecycleCase(unittest.TestCase):
 
     def warnings_about(self, tap, index: int):
         return [message for message in tap.warnings if "stream %d " % index in message]
+
+    def journaled_origin(self, index: int) -> Any:
+        journal = json.loads((self.runtime / "tap.json").read_text(encoding="utf-8"))
+        return journal["streams"].get(str(index))
 
     def open_tap(self, request: TapRequest):
         tap = server.open_tap(request)
@@ -355,8 +361,13 @@ class ServerLifecycleCase(unittest.TestCase):
         self.update_state(drop_origin)
         self.assertEqual(self.snapshot()["streams"][20]["sink"], CAPTURE_SINK)
 
-        tap.close()
+        report = tap.close()
         after = self.snapshot()
+        # The stream now sounds somewhere it never played: the report has to say so.
+        self.assertEqual(len(report.warnings), 1, report.warnings)
+        self.assertIn("stream 20 ", report.warnings[0])
+        self.assertIn("speakers", report.warnings[0])
+        self.assertIn("headphones", report.warnings[0])
         self.assertNotIn("speakers", after["sinks"])
         self.assertNotIn(CAPTURE_SINK, after["sinks"])
         self.assertEqual(after["default_sink"], "headphones")
@@ -391,6 +402,126 @@ class ServerLifecycleCase(unittest.TestCase):
         self.assertEqual(after_second["modules"], before["modules"])
         self.assertEqual(after_second["sinks"], before["sinks"])
         self.assertFalse(second_report.default_sink_restored)
+
+    # --- streams the server has not linked yet ---------------------------------------------
+    #
+    # A stream is listed a moment before it is connected to a sink. "headphones" is not the
+    # default sink, so a stream that is restored to "the default" is visibly misplaced.
+
+    def assert_captured_from_and_returned_to(self, tap, index: int, sink: str) -> None:
+        self.assertEqual(self.journaled_origin(index), {"origin": sink})
+        self.assertEqual(self.snapshot()["streams"][index]["sink"], CAPTURE_SINK)
+        self.assertEqual(self.warnings_about(tap, index), [])
+        report = tap.close()
+        self.assertEqual(report.warnings, ())
+        self.assertEqual(self.snapshot()["streams"][index]["sink"], sink)
+
+    def test_stream_matched_before_it_is_linked_returns_to_its_own_sink(self) -> None:
+        self.add_stream(30, None, app_name="Late Player", links_to="headphones",
+                        links_after_s=0.4)
+        self.assertEqual([stream.sink_name for stream in server.list_streams()
+                          if stream.index == 30], [""])
+        tap = self.open_tap(TapRequest(
+            mode="isolate", selectors=("late",), sink="speakers", follow=False))
+        self.assert_captured_from_and_returned_to(tap, 30, "headphones")
+
+    def test_stream_that_starts_while_the_tap_waits_returns_to_its_own_sink(self) -> None:
+        opened: Dict[str, Any] = {}
+
+        def open_tap() -> None:
+            opened["tap"] = self.open_tap(TapRequest(
+                mode="isolate", selectors=("late",), sink="speakers", wait_s=20.0,
+                follow=False))
+
+        thread = threading.Thread(target=open_tap)
+        thread.start()
+        time.sleep(0.5)    # the tap is waiting for its first stream
+        self.add_stream(30, None, app_name="Late Player", links_to="headphones",
+                        links_after_s=0.4)
+        thread.join(30.0)
+        self.assertIn("tap", opened)
+        self.assert_captured_from_and_returned_to(opened["tap"], 30, "headphones")
+
+    def test_followed_stream_is_taken_only_once_it_is_linked(self) -> None:
+        tap = self.open_tap(TapRequest(
+            mode="isolate", selectors=("alpha", "late"), sink="speakers", follow=True))
+        self.add_stream(30, None, app_name="Late Player", links_to="headphones",
+                        links_after_s=0.4)
+        self.wait_for_stream(tap, 30)
+        self.assert_captured_from_and_returned_to(tap, 30, "headphones")
+
+    def test_system_tap_sorts_out_streams_that_are_not_linked_yet(self) -> None:
+        # One asked for a sink of its own; the other for none and so follows the default,
+        # which the tap is about to take over.
+        self.add_stream(30, None, app_name="Pinned", links_to="headphones", links_after_s=0.4)
+        self.add_stream(31, None, app_name="Floating", links_after_s=0.4)
+        tap = self.open_tap(TapRequest(mode="system", sink="speakers"))
+        self.assertIsNone(self.journaled_origin(31))
+        self.wait_for_stream(tap, 31)
+        self.assertEqual(self.snapshot()["streams"][31]["sink"], CAPTURE_SINK)
+        self.assert_captured_from_and_returned_to(tap, 30, "headphones")
+        self.assertEqual(self.snapshot()["streams"][31]["sink"], "speakers")
+
+    def test_stream_that_is_never_linked_is_restored_by_what_it_asked_for(self) -> None:
+        self.add_stream(30, None, app_name="Pinned", links_to="headphones")
+        self.add_stream(31, None, app_name="Floating")
+        with mock.patch.object(server_core, "_LINK_TIMEOUT_S", 0.3):
+            tap = self.open_tap(TapRequest(
+                mode="isolate", selectors=("pinned", "floating"), sink="speakers",
+                follow=False))
+        self.assertEqual(self.journaled_origin(30), {"origin": "headphones", "guessed": True})
+        self.assertEqual(self.journaled_origin(31), {"origin": "", "guessed": True})
+        self.assertIn("headphones", self.warnings_about(tap, 30)[0])
+        self.assertIn("default output", self.warnings_about(tap, 31)[0])
+
+        report = tap.close()
+        placed = self.snapshot()["streams"]
+        self.assertEqual((placed[30]["sink"], placed[31]["sink"]), ("headphones", "speakers"))
+        # Neither went back to a sink it had played on: both are reported.
+        self.assertEqual(len(report.warnings), 2, report.warnings)
+        self.assertIn("stream 30 ", report.warnings[0])
+        self.assertIn("headphones", report.warnings[0])
+        self.assertIn("stream 31 ", report.warnings[1])
+        self.assertIn("default output", report.warnings[1])
+        self.assertEqual(server.state(), "inactive")
+
+    def test_followed_stream_that_is_never_linked_is_taken_after_a_bounded_wait(self) -> None:
+        with mock.patch.object(server_core, "_LINK_TIMEOUT_S", 0.3):
+            tap = self.open_tap(TapRequest(
+                mode="isolate", selectors=("alpha", "pinned"), sink="speakers", follow=True))
+            self.add_stream(30, None, app_name="Pinned", links_to="headphones")
+            self.wait_for_stream(tap, 30)
+        self.assertEqual(self.journaled_origin(30), {"origin": "headphones", "guessed": True})
+        self.assertEqual(len(self.warnings_about(tap, 30)), 1, tap.warnings)
+        report = tap.close()
+        self.assertEqual(self.snapshot()["streams"][30]["sink"], "headphones")
+        self.assertEqual(len(report.warnings), 1, report.warnings)
+
+    def test_stream_returns_to_a_sink_whose_name_is_a_number(self) -> None:
+        # pactl reads "11" as the sink with index 11, which here is "headphones".
+        def numeric_name(state):
+            ms.add_sink(state, ms.make_sink(12, "11"))
+            ms.add_stream(state, ms.make_stream(30, "11", app_name="Numbered"))
+
+        self.update_state(numeric_name)
+        tap = self.open_tap(TapRequest(
+            mode="isolate", selectors=("numbered",), sink="speakers", follow=False))
+        self.assertEqual(self.snapshot()["streams"][30]["sink"], CAPTURE_SINK)
+        tap.close()
+        self.assertEqual(self.snapshot()["streams"][30]["sink"], "11")
+
+    def test_repair_returns_a_followed_late_stream_to_its_own_sink(self) -> None:
+        child = self.spawn_child(mode="isolate", selectors=["alpha", "late"],
+                                 sink="speakers", listen=True, follow=True)
+        self.wait_child_ready(child)
+        self.add_stream(30, None, app_name="Late Player", links_to="headphones",
+                        links_after_s=0.4)
+        self.wait_until("the child to follow the late stream",
+                        lambda: self.snapshot()["streams"][30]["sink"] == CAPTURE_SINK)
+        self.kill_child(child)
+        report = server.repair()
+        self.assertEqual(report.warnings, ())
+        self.assertEqual(self.snapshot()["streams"][30]["sink"], "headphones")
 
     # --- capture-sink shape ---------------------------------------------------------------
 

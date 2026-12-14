@@ -25,6 +25,10 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import mock_state as ms  # noqa: E402
 
 
+# PA_INVALID_INDEX: what pactl prints as the sink of a stream that is not linked to one yet.
+UNLINKED = 4294967295
+
+
 class PactlError(Exception):
     """A command failed the way pactl reports a failure: message on stderr, exit 1."""
 
@@ -293,13 +297,13 @@ def _short_source_text(source: Dict[str, Any]) -> str:
 
 def _stream_json(state: Dict[str, Any], stream: Dict[str, Any]) -> Dict[str, Any]:
     channel_map = list(stream["channel_map"])
-    sink = ms.find_sink(state, stream.get("sink"))
+    sink = ms.sink_named(state, stream.get("sink"))
     return {
         "index": int(stream["index"]),
         "driver": stream.get("driver", "PipeWire"),
         "owner_module": None,
         "client": "1",
-        "sink": int(sink["index"]) if sink is not None else -1,
+        "sink": int(sink["index"]) if sink is not None else UNLINKED,
         "sample_specification": ms.spec_text(stream["sample_spec"]),
         "channel_map": _channel_map(channel_map),
         "format": "pcm",
@@ -316,13 +320,13 @@ def _stream_json(state: Dict[str, Any], stream: Dict[str, Any]) -> Dict[str, Any
 
 def _stream_text(state: Dict[str, Any], stream: Dict[str, Any]) -> str:
     channel_map = list(stream["channel_map"])
-    sink = ms.find_sink(state, stream.get("sink"))
+    sink = ms.sink_named(state, stream.get("sink"))
     lines = [
         "Sink Input #%d" % int(stream["index"]),
         "\tDriver: %s" % stream.get("driver", "PipeWire"),
         "\tOwner Module: n/a",
         "\tClient: 1",
-        "\tSink: %s" % (int(sink["index"]) if sink is not None else "n/a"),
+        "\tSink: %d" % (int(sink["index"]) if sink is not None else UNLINKED),
         "\tSample Specification: %s" % ms.spec_text(stream["sample_spec"]),
         "\tChannel Map: %s" % _channel_map(channel_map),
         "\tFormat: pcm",
@@ -340,7 +344,7 @@ def _stream_text(state: Dict[str, Any], stream: Dict[str, Any]) -> str:
 
 
 def _short_stream_text(state: Dict[str, Any], stream: Dict[str, Any]) -> str:
-    sink = ms.find_sink(state, stream.get("sink"))
+    sink = ms.sink_named(state, stream.get("sink"))
     return "%d\t%s\t%s" % (
         int(stream["index"]), sink["name"] if sink is not None else "n/a",
         stream.get("properties", {}).get("application.name", ""))
@@ -603,6 +607,7 @@ def cmd_move_sink_input(fmt: str, rest: List[str]) -> int:
             stream["lost_a_move"] = True
         else:
             stream["sink"] = sink["name"]
+            stream["links_at"] = None
     return 0
 
 

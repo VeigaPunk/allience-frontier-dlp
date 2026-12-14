@@ -99,8 +99,11 @@ class PulseClient:
             found = parse_streams_text(self.run(("list", "sink-inputs")))
         # pactl reports a sink-input's destination by numeric sink index.
         # The public contract uses names so restoration survives index reuse.
+        # A stream exists before the server has connected it to a sink (pactl then prints the
+        # invalid index 4294967295), and a sink can vanish between the two listings. Either
+        # way the stream has no sink that could be named: its `sink_name` is "".
         by_index = {str(sink.index): sink.name for sink in self.sinks()}
-        return tuple(replace(stream, sink_name=by_index.get(stream.sink_name, stream.sink_name)) for stream in found)
+        return tuple(replace(stream, sink_name=by_index.get(stream.sink_name, "")) for stream in found)
 
     def default_sink(self) -> str:
         return self.info().get("default_sink", "")
@@ -116,7 +119,16 @@ class PulseClient:
         self.run(("unload-module", str(index)))
 
     def move_stream(self, index: int, sink_name: str) -> None:
-        self.run(("move-sink-input", str(index), sink_name))
+        target = sink_name
+        if sink_name.isdigit():
+            # pactl reads an all-digit argument as a sink index, not as a name.
+            for sink in self.sinks():
+                if sink.name == sink_name:
+                    target = str(sink.index)
+                    break
+            else:
+                raise MissingDependency("audio sink %r does not exist" % sink_name)
+        self.run(("move-sink-input", str(index), target))
 
     def set_default_sink(self, name: str) -> None:
         self.run(("set-default-sink", name))

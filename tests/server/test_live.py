@@ -1,12 +1,16 @@
 """Live tests for afd.server against a real PulseAudio/PipeWire server.
 
 They run only with ``AFD_LIVE=1`` and are skipped otherwise, so the hermetic suite
-never needs an audio server.  Each test creates its own null sinks
-(``afd_t_server_live_*``), points ``AFD_SINK_NAME`` and ``AFD_RUNTIME_DIR`` at
-values of its own, starts ffmpeg lavfi players into its own "speakers" sink, and
-captures the capture sink monitor with ``parec``.  No operator sink, stream,
-default or hardware is touched, and every player and module is cleaned up on
-every exit path.
+never needs an audio server.  By default they run on a PipeWire graph of their own
+(see private_server.py): a routing bug under test then misplaces a tone onto a null
+sink, never onto somebody's speakers.  ``AFD_LIVE_SERVER=session`` runs them on the
+caller's own server instead.
+
+Each test creates its own null sinks (``afd_t_server_live_*``), points
+``AFD_SINK_NAME`` and ``AFD_RUNTIME_DIR`` at values of its own, starts ffmpeg lavfi
+players into its own "speakers" sink, and captures the capture sink monitor with
+``parec``.  No sink, stream or default the tests did not create is touched, and
+every player and module is cleaned up on every exit path.
 
 Channel fidelity is measured offline: one distinct sine tone per channel, one
 tone per 0.5 s analysis window (an exact DFT bin at 48 kHz), Goertzel per
@@ -38,6 +42,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from afd import contracts, formats
 from tests.scratch import scratch_root
+from tests.server.private_server import SERVER_MODE, private_server
 
 SCRATCH_ROOT = scratch_root("server-live")
 RATE = 48000
@@ -241,6 +246,10 @@ class LiveServerTests(unittest.TestCase):
                    if shutil.which(name) is None]
         if missing:
             raise unittest.SkipTest("missing external tools: %s" % ", ".join(missing))
+        if SERVER_MODE == "private":
+            graph = private_server()
+            graph.enter()
+            cls.addClassCleanup(graph.leave)
         info = _run([cls.pactl, "info"])
         if info.returncode != 0:
             raise unittest.SkipTest("no audio server reachable through pactl: %s"
