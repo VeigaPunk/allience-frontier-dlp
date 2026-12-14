@@ -564,6 +564,22 @@ class CodecIntegrationTests(unittest.TestCase):
                 )
                 self._assert_tones(decoded, 6, FREQS_51, minimum=0.05)
 
+    def test_lossy_7_1_channel_order_where_the_codec_supports_it(self):
+        for codec, encoder in (("aac", "aac"), ("opus", "libopus")):
+            with self.subTest(codec=codec):
+                self._require_encoder(encoder)
+                output = self.tmpdir / ("lossy-7.1-" + codec + CODEC_SUFFIX[codec])
+                [produced] = process(
+                    self.m71_24, output,
+                    contracts.PostOptions(trim=False, codec=codec, manifest=False), {},
+                )
+                self.assertEqual(produced.layout, "7.1")
+                self._assert_layout(output, "7.1", 8)
+                decoded = self._decode(output, "s32le")
+                frames = self._frame_count(decoded, 8, codec)
+                self.assertLessEqual(abs(frames - FRAMES), 4096)
+                self._assert_tones(decoded, 8, FREQS_71, minimum=0.05)
+
     def test_libopus_family_one_preserves_5_0_and_6_1_order(self):
         self._require_encoder("libopus")
         cases = (
