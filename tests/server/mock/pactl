@@ -1,0 +1,744 @@
+#!/usr/bin/env python3
+"""Hermetic stand-in for the `pactl` command line.
+
+Every command operates on the JSON document named by $AFD_MOCK_STATE; no audio server is
+contacted.  The printed JSON and text deliberately follow pactl's formats closely enough for
+`afd.server` to parse them: JSON field names and units match `pactl -f json`, text property
+values are quoted, and `list short modules` carries the module index, name and argument.
+
+Supported verbs: info, list sinks, list sink-inputs, list sources, list modules (plain and
+short), get-default-sink, load-module module-null-sink/module-loopback (and any other module),
+move-sink-input, set-default-sink, unload-module, subscribe.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import signal
+import sys
+import time
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+import mock_state as ms  # noqa: E402
+
+
+class PactlError(Exception):
+    """A command failed the way pactl reports a failure: message on stderr, exit 1."""
+
+
+class StateUnavailable(Exception):
+    """The mock server has no state file: emulate an unreachable audio server."""
+
+
+def state_path() -> str:
+    path = os.environ.get("AFD_MOCK_STATE")
+    if not path:
+        raise StateUnavailable("AFD_MOCK_STATE is not set")
+    return path
+
+
+def load_state() -> Dict[str, Any]:
+    path = state_path()
+    try:
+        return ms.read_state(path)
+    except (OSError, ValueError) as exc:
+        raise StateUnavailable(str(exc))
+
+
+def _json_print(value: Any) -> None:
+    print(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+
+def _quote(value: str) -> str:
+    escaped = (value.replace("\\", "\\\\").replace('"', '\\"')
+               .replace("\n", "\\n").replace("\t", "\\t"))
+    return '"%s"' % escaped
+
+
+def _yes(value: bool) -> str:
+    return "yes" if value else "no"
+
+
+def _default_sink(state: Dict[str, Any]) -> str:
+    return ms.default_sink_name(state)
+
+
+def _default_source(state: Dict[str, Any]) -> str:
+    return state.get("server", {}).get("default_source", "")
+
+
+def _channel_map(value: Iterable[str]) -> str:
+    return ",".join(value)
+
+
+def _volume_value(percent: Optional[float]) -> Tuple[int, str, str]:
+    if percent is None:
+        return 65536, "100%", "0.00 dB"
+    value = int(round(float(percent) * 655.36))
+    shown = "%d%%" % int(round(float(percent)))
+    if percent <= 0:
+        decibels = "-inf dB"
+    else:
+        decibels = "%.2f dB" % (20.0 * math.log10(float(percent) / 100.0))
+    return value, shown, decibels
+
+
+def _volume_json(channel_map: Sequence[str], percent: Optional[float]) -> Dict[str, Any]:
+    value, shown, decibels = _volume_value(percent)
+    return {
+        position: {"value": value, "value_percent": shown, "db": decibels}
+        for position in channel_map
+    }
+
+
+def _base_volume_json(channel_map: Sequence[str]) -> Dict[str, Any]:
+    return _volume_json(channel_map, 100.0)
+
+
+def _volume_text(channel_map: Sequence[str], percent: Optional[float]) -> List[str]:
+    value, shown, decibels = _volume_value(percent)
+    parts = ["%s: %d / %s / %s" % (position, value, shown, decibels)
+             for position in channel_map]
+    lines = ["\tVolume: " + ",   ".join(parts)]
+    if len(parts) > 1:
+        lines.append("\t        balance 0.00")
+    return lines
+
+
+def _properties_text(properties: Dict[str, str]) -> List[str]:
+    lines = ["\tProperties:"]
+    if not properties:
+        lines.append("\t\tn/a = \"n/a\"")
+        return lines
+    for key, value in properties.items():
+        lines.append("\t\t%s = %s" % (key, _quote(str(value))))
+    return lines
+
+
+def _spec_of(obj: Dict[str, Any]) -> Tuple[str, int, int]:
+    spec = obj["sample_spec"]
+    return spec["format"], int(spec["rate"]), int(spec["channels"])
+
+
+# --- info ------------------------------------------------------------------------------------
+
+def _info_json(state: Dict[str, Any]) -> Dict[str, Any]:
+    server = state.get("server", {})
+    spec = server.get("default_spec") or ms.sample_spec()
+    default_map = ms.default_channel_map(int(spec["channels"]))
+    return {
+        "server_string": "/run/user/1000/pulse/native",
+        "library_protocol_version": 35,
+        "server_protocol_version": 35,
+        "is_local": "yes",
+        "client_index": 1,
+        "tile_size": "65472",
+        "user_name": "mock",
+        "host_name": "mock",
+        "server_name": server.get("name", "PulseAudio (on PipeWire mock)"),
+        "server_version": server.get("version", "15.0.0"),
+        "default_sample_specification": ms.spec_text(spec),
+        "default_channel_map": _channel_map(default_map),
+        "default_sink_name": _default_sink(state),
+        "default_source_name": _default_source(state),
+        "cookie": "0000:0000",
+    }
+
+
+def _info_text(state: Dict[str, Any]) -> str:
+    info = _info_json(state)
+    lines = [
+        ("Server String", info["server_string"]),
+        ("Library Protocol Version", str(info["library_protocol_version"])),
+        ("Server Protocol Version", str(info["server_protocol_version"])),
+        ("Is Local", info["is_local"]),
+        ("Client Index", str(info["client_index"])),
+        ("Tile Size", info["tile_size"]),
+        ("User Name", info["user_name"]),
+        ("Host Name", info["host_name"]),
+        ("Server Name", info["server_name"]),
+        ("Server Version", info["server_version"]),
+        ("Default Sample Specification", info["default_sample_specification"]),
+        ("Default Channel Map", info["default_channel_map"]),
+        ("Default Sink", info["default_sink_name"]),
+        ("Default Source", info["default_source_name"]),
+        ("Cookie", info["cookie"]),
+    ]
+    return "\n".join("%s: %s" % item for item in lines)
+
+
+# --- sinks -----------------------------------------------------------------------------------
+
+def _sink_json(state: Dict[str, Any], sink: Dict[str, Any]) -> Dict[str, Any]:
+    spec = _spec_of(sink)
+    channel_map = list(sink["channel_map"])
+    owner = sink.get("owner_module")
+    return {
+        "index": int(sink["index"]),
+        "state": sink.get("state", "IDLE"),
+        "name": sink["name"],
+        "description": sink.get("description") or sink["name"],
+        "driver": sink.get("driver", "PipeWire"),
+        "sample_specification": ms.spec_text(sink["sample_spec"]),
+        "channel_map": _channel_map(channel_map),
+        "owner_module": owner if owner is not None else 4294967295,
+        "mute": bool(sink.get("mute", False)),
+        "volume": _volume_json(channel_map, sink.get("volume_percent", 100.0)),
+        "balance": 0.0,
+        "base_volume": _base_volume_json(channel_map),
+        "monitor_source": sink["monitor_source"],
+        "latency": {"actual": 0.0, "configured": 0.0},
+        "flags": ["HARDWARE", "DECIBEL_VOLUME", "LATENCY"],
+        "properties": dict(sink.get("properties", {})),
+        "ports": [],
+        "active_port": None,
+        "formats": ["pcm"],
+    }
+
+
+def _sink_text(state: Dict[str, Any], sink: Dict[str, Any]) -> str:
+    channel_map = list(sink["channel_map"])
+    owner = sink.get("owner_module")
+    lines = [
+        "Sink #%d" % int(sink["index"]),
+        "\tState: %s" % sink.get("state", "IDLE"),
+        "\tName: %s" % sink["name"],
+        "\tDescription: %s" % (sink.get("description") or sink["name"]),
+        "\tDriver: %s" % sink.get("driver", "PipeWire"),
+        "\tSample Specification: %s" % ms.spec_text(sink["sample_spec"]),
+        "\tChannel Map: %s" % _channel_map(channel_map),
+        "\tOwner Module: %s" % (owner if owner is not None else "n/a"),
+        "\tMute: %s" % _yes(bool(sink.get("mute", False))),
+    ]
+    lines.extend(_volume_text(channel_map, sink.get("volume_percent", 100.0)))
+    lines.extend([
+        "\tBase Volume: %d / 100%% / 0.00 dB" % _volume_value(100.0)[0],
+        "\tMonitor Source: %s" % sink["monitor_source"],
+        "\tLatency: 0 usec, configured 0 usec",
+        "\tFlags: HARDWARE DECIBEL_VOLUME LATENCY ",
+    ])
+    lines.extend(_properties_text(dict(sink.get("properties", {}))))
+    return "\n".join(lines)
+
+
+def _short_sink_text(sink: Dict[str, Any]) -> str:
+    return "%d\t%s\t%s\t%s\t%s" % (
+        int(sink["index"]), sink["name"], sink.get("driver", "PipeWire"),
+        ms.spec_text(sink["sample_spec"]), sink.get("state", "IDLE"))
+
+
+# --- sources ---------------------------------------------------------------------------------
+
+def _source_json(state: Dict[str, Any], source: Dict[str, Any]) -> Dict[str, Any]:
+    channel_map = list(source["channel_map"])
+    owner = source.get("owner_module")
+    return {
+        "index": int(source["index"]),
+        "state": source.get("state", "IDLE"),
+        "name": source["name"],
+        "description": source.get("description") or source["name"],
+        "driver": source.get("driver", "PipeWire"),
+        "sample_specification": ms.spec_text(source["sample_spec"]),
+        "channel_map": _channel_map(channel_map),
+        "owner_module": owner if owner is not None else 4294967295,
+        "mute": bool(source.get("mute", False)),
+        "volume": _volume_json(channel_map, source.get("volume_percent", 100.0)),
+        "balance": 0.0,
+        "base_volume": _base_volume_json(channel_map),
+        "monitor_of_sink": source.get("monitor_of_sink"),
+        "latency": {"actual": 0.0, "configured": 0.0},
+        "flags": ["HARDWARE", "DECIBEL_VOLUME", "LATENCY"],
+        "properties": dict(source.get("properties", {})),
+        "ports": [],
+        "active_port": None,
+        "formats": ["pcm"],
+    }
+
+
+def _source_text(state: Dict[str, Any], source: Dict[str, Any]) -> str:
+    channel_map = list(source["channel_map"])
+    owner = source.get("owner_module")
+    lines = [
+        "Source #%d" % int(source["index"]),
+        "\tState: %s" % source.get("state", "IDLE"),
+        "\tName: %s" % source["name"],
+        "\tDescription: %s" % (source.get("description") or source["name"]),
+        "\tDriver: %s" % source.get("driver", "PipeWire"),
+        "\tSample Specification: %s" % ms.spec_text(source["sample_spec"]),
+        "\tChannel Map: %s" % _channel_map(channel_map),
+        "\tOwner Module: %s" % (owner if owner is not None else "n/a"),
+        "\tMute: %s" % _yes(bool(source.get("mute", False))),
+    ]
+    lines.extend(_volume_text(channel_map, source.get("volume_percent", 100.0)))
+    lines.extend([
+        "\tBase Volume: %d / 100%% / 0.00 dB" % _volume_value(100.0)[0],
+        "\tMonitor of Sink: %s" % (source.get("monitor_of_sink") or "n/a"),
+        "\tLatency: 0 usec, configured 0 usec",
+        "\tFlags: HARDWARE DECIBEL_VOLUME LATENCY ",
+    ])
+    lines.extend(_properties_text(dict(source.get("properties", {}))))
+    return "\n".join(lines)
+
+
+def _short_source_text(source: Dict[str, Any]) -> str:
+    return "%d\t%s\t%s\t%s\t%s" % (
+        int(source["index"]), source["name"], source.get("driver", "PipeWire"),
+        ms.spec_text(source["sample_spec"]), source.get("state", "IDLE"))
+
+
+# --- sink inputs -----------------------------------------------------------------------------
+
+def _stream_json(state: Dict[str, Any], stream: Dict[str, Any]) -> Dict[str, Any]:
+    channel_map = list(stream["channel_map"])
+    sink = ms.find_sink(state, stream.get("sink"))
+    return {
+        "index": int(stream["index"]),
+        "driver": stream.get("driver", "PipeWire"),
+        "owner_module": None,
+        "client": "1",
+        "sink": int(sink["index"]) if sink is not None else -1,
+        "sample_specification": ms.spec_text(stream["sample_spec"]),
+        "channel_map": _channel_map(channel_map),
+        "format": "pcm",
+        "corked": bool(stream.get("corked", False)),
+        "mute": bool(stream.get("mute", False)),
+        "volume": _volume_json(channel_map, stream.get("volume_percent", 100.0)),
+        "balance": 0.0,
+        "buffer_latency_usec": 0.0,
+        "sink_latency_usec": 0.0,
+        "resample_method": "PipeWire",
+        "properties": dict(stream.get("properties", {})),
+    }
+
+
+def _stream_text(state: Dict[str, Any], stream: Dict[str, Any]) -> str:
+    channel_map = list(stream["channel_map"])
+    sink = ms.find_sink(state, stream.get("sink"))
+    lines = [
+        "Sink Input #%d" % int(stream["index"]),
+        "\tDriver: %s" % stream.get("driver", "PipeWire"),
+        "\tOwner Module: n/a",
+        "\tClient: 1",
+        "\tSink: %s" % (int(sink["index"]) if sink is not None else "n/a"),
+        "\tSample Specification: %s" % ms.spec_text(stream["sample_spec"]),
+        "\tChannel Map: %s" % _channel_map(channel_map),
+        "\tFormat: pcm",
+        "\tCorked: %s" % _yes(bool(stream.get("corked", False))),
+        "\tMute: %s" % _yes(bool(stream.get("mute", False))),
+    ]
+    lines.extend(_volume_text(channel_map, stream.get("volume_percent", 100.0)))
+    lines.extend([
+        "\tBuffer Latency: 0 usec",
+        "\tSink Latency: 0 usec",
+        "\tResample method: PipeWire",
+    ])
+    lines.extend(_properties_text(dict(stream.get("properties", {}))))
+    return "\n".join(lines)
+
+
+def _short_stream_text(state: Dict[str, Any], stream: Dict[str, Any]) -> str:
+    sink = ms.find_sink(state, stream.get("sink"))
+    return "%d\t%s\t%s" % (
+        int(stream["index"]), sink["name"] if sink is not None else "n/a",
+        stream.get("properties", {}).get("application.name", ""))
+
+
+# --- modules ---------------------------------------------------------------------------------
+
+def _module_json(module: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "index": int(module["index"]),
+        "name": module["name"],
+        "argument": module.get("argument", ""),
+        "usage_counter": "n/a",
+        "properties": {
+            "module.description": "mock module",
+            "module.version": "mock",
+        },
+    }
+
+
+def _module_text(module: Dict[str, Any]) -> str:
+    return "\n".join([
+        "Module #%d" % int(module["index"]),
+        "\tName: %s" % module["name"],
+        "\tArgument: %s" % module.get("argument", ""),
+        "\tUsage counter: n/a",
+        "\tProperties:",
+        "\t\tmodule.description = \"mock module\"",
+    ])
+
+
+# --- module loading --------------------------------------------------------------------------
+
+def _pairs(tokens: Sequence[str]) -> Dict[str, str]:
+    pairs: Dict[str, str] = {}
+    for token in tokens:
+        if "=" in token:
+            key, value = token.split("=", 1)
+            pairs.setdefault(key, value)
+    return pairs
+
+
+def _sink_properties(value: str) -> Dict[str, str]:
+    properties: Dict[str, str] = {}
+    for item in value.split(","):
+        item = item.strip()
+        if "=" in item:
+            key, item_value = item.split("=", 1)
+            properties[key.strip()] = item_value.strip()
+    return properties
+
+
+def _position_abbreviation(position: str) -> str:
+    return {
+        "front-left": "FL",
+        "front-right": "FR",
+        "front-center": "FC",
+        "lfe": "LFE",
+        "rear-left": "RL",
+        "rear-right": "RR",
+        "rear-center": "RC",
+        "side-left": "SL",
+        "side-right": "SR",
+        "mono": "MONO",
+    }.get(position, position.upper())
+
+
+def _build_null_sink(state: Dict[str, Any], module_id: int,
+                     tokens: Sequence[str]) -> Dict[str, Any]:
+    args = _pairs(tokens)
+    sink_name = args.get("sink_name") or "null"
+    if ms.find_sink(state, sink_name) is not None:
+        raise PactlError("Name already taken")
+    if "channel_map" in args and args["channel_map"]:
+        channel_map = tuple(part.strip() for part in args["channel_map"].split(",")
+                            if part.strip())
+    elif "channels" in args:
+        channel_map = ms.default_channel_map(int(args["channels"]))
+    else:
+        channel_map = ms.default_channel_map(2)
+    if "channels" in args:
+        channels = int(args["channels"])
+        if channels != len(channel_map):
+            raise PactlError("Invalid argument")
+    else:
+        channels = len(channel_map)
+    rate = int(args.get("rate", ms.DEFAULT_RATE))
+    sample_format = args.get("format", ms.DEFAULT_FORMAT)
+    sink_properties = _sink_properties(args.get("sink_properties", ""))
+    description = sink_properties.get("device.description") or "%s Audio/Sink sink" % sink_name
+    properties = {
+        "node.name": sink_name,
+        "audio.rate": str(rate),
+        "audio.channels": str(channels),
+        "audio.position": "[ %s ]" % ", ".join(_position_abbreviation(p) for p in channel_map),
+        "media.class": "Audio/Sink",
+        "device.description": description,
+        "factory.name": "support.null-audio-sink",
+        "pulse.module.id": str(module_id),
+    }
+    properties.update({key: value for key, value in sink_properties.items()
+                       if key not in properties})
+    sink = ms.make_sink(
+        ms.alloc_index(state),
+        sink_name,
+        format=sample_format,
+        rate=rate,
+        channel_map=channel_map,
+        description=description,
+        owner_module=module_id,
+        properties=properties,
+    )
+    ms.add_sink(state, sink)
+    return sink
+
+
+def _validate_loopback(state: Dict[str, Any], tokens: Sequence[str]) -> None:
+    args = _pairs(tokens)
+    source = args.get("source")
+    sink = args.get("sink")
+    if source is not None and ms.find_source(state, source) is None:
+        raise PactlError("No such entity")
+    if sink is not None and ms.find_sink(state, sink) is None:
+        raise PactlError("No such entity")
+    if "sink_index" in args and ms.find_sink(state, args["sink_index"]) is None:
+        raise PactlError("No such entity")
+
+
+# --- commands --------------------------------------------------------------------------------
+
+def cmd_info(fmt: str, rest: List[str]) -> int:
+    state = load_state()
+    if fmt == "json":
+        _json_print(_info_json(state))
+    else:
+        print(_info_text(state))
+    return 0
+
+
+def cmd_get_default_sink(fmt: str, rest: List[str]) -> int:
+    print(_default_sink(load_state()))
+    return 0
+
+
+def cmd_list(fmt: str, rest: List[str]) -> int:
+    state = load_state()
+    short = len(rest) > 1 and rest[1] == "short"
+    kind_index = 2 if short else 1
+    if len(rest) <= kind_index:
+        raise PactlError("Invalid argument")
+    kind = rest[kind_index]
+    if kind == "sinks":
+        sinks = state.get("sinks", [])
+        if fmt == "json":
+            _json_print([_sink_json(state, sink) for sink in sinks])
+        elif short:
+            print("\n".join(_short_sink_text(sink) for sink in sinks))
+        else:
+            print("\n\n".join(_sink_text(state, sink) for sink in sinks))
+        return 0
+    if kind == "sources":
+        sources = state.get("sources", [])
+        if fmt == "json":
+            _json_print([_source_json(state, source) for source in sources])
+        elif short:
+            print("\n".join(_short_source_text(source) for source in sources))
+        else:
+            print("\n\n".join(_source_text(state, source) for source in sources))
+        return 0
+    if kind == "sink-inputs":
+        streams = state.get("sink_inputs", [])
+        if fmt == "json":
+            _json_print([_stream_json(state, stream) for stream in streams])
+        elif short:
+            print("\n".join(_short_stream_text(state, stream) for stream in streams))
+        else:
+            print("\n\n".join(_stream_text(state, stream) for stream in streams))
+        return 0
+    if kind == "modules":
+        modules = state.get("modules", [])
+        if fmt == "json":
+            if short:
+                _json_print([{"index": int(module["index"]), "name": module["name"],
+                              "argument": module.get("argument", "")}
+                             for module in modules])
+            else:
+                _json_print([_module_json(module) for module in modules])
+        elif short:
+            print("\n".join("%d\t%s\t%s" % (int(module["index"]), module["name"],
+                                            module.get("argument", ""))
+                            for module in modules))
+        else:
+            print("\n\n".join(_module_text(module) for module in modules))
+        return 0
+    raise PactlError("Invalid argument")
+
+
+def cmd_load_module(fmt: str, rest: List[str]) -> int:
+    if len(rest) < 2:
+        raise PactlError("Invalid argument")
+    name = rest[1]
+    tokens = rest[2:]
+    argument = " ".join(tokens)
+    path = state_path()
+    with ms.state_transaction(path) as state:
+        module_id = ms.alloc_module_index(state)
+        if name == "module-null-sink":
+            _build_null_sink(state, module_id, tokens)
+        elif name == "module-loopback":
+            _validate_loopback(state, tokens)
+        ms.add_module(state, ms.make_module(module_id, name, argument))
+    print(module_id)
+    return 0
+
+
+def cmd_unload_module(fmt: str, rest: List[str]) -> int:
+    if len(rest) < 2 or not rest[1].isdigit():
+        raise PactlError("Invalid argument")
+    module_id = int(rest[1])
+    with ms.state_transaction(state_path()) as state:
+        module = ms.find_module(state, module_id)
+        if module is None:
+            raise PactlError("No such entity")
+        if module["name"] == "module-null-sink":
+            owned = [sink for sink in list(state.get("sinks", []))
+                     if sink.get("owner_module") == module_id]
+            for sink in owned:
+                ms.remove_sink(state, sink["name"])
+            # pipewire-pulse may asynchronously re-home a stream during sink
+            # removal, overtaking an immediately preceding move-sink-input.
+            rehomed = os.environ.get("AFD_MOCK_REHOME_ON_UNLOAD", "").split(",")
+            for stream in state.get("sink_inputs", []):
+                if str(stream["index"]) in rehomed:
+                    stream["sink"] = ms.default_sink_name(state)
+        state["modules"] = [item for item in state.get("modules", [])
+                            if int(item["index"]) != module_id]
+    return 0
+
+
+def cmd_move_sink_input(fmt: str, rest: List[str]) -> int:
+    if len(rest) < 3 or not rest[1].isdigit():
+        raise PactlError("Invalid argument")
+    stream_index = int(rest[1])
+    with ms.state_transaction(state_path()) as state:
+        stream = ms.find_stream(state, stream_index)
+        if stream is None:
+            raise PactlError("No such entity")
+        sink = ms.find_sink(state, rest[2])
+        if sink is None:
+            raise PactlError("No such entity")
+        stream["sink"] = sink["name"]
+    return 0
+
+
+def cmd_set_default_sink(fmt: str, rest: List[str]) -> int:
+    if len(rest) < 2:
+        raise PactlError("Invalid argument")
+    with ms.state_transaction(state_path()) as state:
+        sink = ms.find_sink(state, rest[1])
+        if sink is None:
+            raise PactlError("No such entity")
+        state.setdefault("server", {})["default_sink"] = sink["name"]
+    return 0
+
+
+# --- subscribe -------------------------------------------------------------------------------
+
+_EVENT_OBJECTS = (("modules", "module"), ("sinks", "sink"),
+                  ("sources", "source"), ("sink-inputs", "sink-input"))
+
+
+def _event_snapshot(state: Dict[str, Any]) -> Dict[str, Any]:
+    result: Dict[str, Any] = {
+        "server": _default_sink(state),
+        "modules": {},
+        "sinks": {},
+        "sources": {},
+        "sink-inputs": {},
+    }
+    for module in state.get("modules", []):
+        result["modules"][int(module["index"])] = (module["name"], module.get("argument", ""))
+    for sink in state.get("sinks", []):
+        result["sinks"][int(sink["index"])] = (
+            sink["name"], sink.get("state", "IDLE"), sink["monitor_source"])
+    for source in state.get("sources", []):
+        result["sources"][int(source["index"])] = (source["name"], source.get("state", "IDLE"))
+    for stream in state.get("sink_inputs", []):
+        result["sink-inputs"][int(stream["index"])] = (
+            ms.sink_name_of(state, stream), bool(stream.get("corked")),
+            bool(stream.get("mute")), stream.get("volume_percent"))
+    return result
+
+
+def _emit_events(previous: Dict[str, Any], current: Dict[str, Any]) -> None:
+    if previous["server"] != current["server"]:
+        print("Event 'change' on server #0", flush=True)
+    for kind, event_name in _EVENT_OBJECTS:
+        before = previous[kind]
+        after = current[kind]
+        for index in sorted(set(before) | set(after)):
+            if index not in before:
+                print("Event 'new' on %s #%d" % (event_name, index), flush=True)
+            elif index not in after:
+                print("Event 'remove' on %s #%d" % (event_name, index), flush=True)
+            elif before[index] != after[index]:
+                print("Event 'change' on %s #%d" % (event_name, index), flush=True)
+
+
+def cmd_subscribe(fmt: str, rest: List[str]) -> int:
+    state = load_state()
+    previous = _event_snapshot(state)
+    marker = os.environ.get("AFD_MOCK_SUBSCRIBE_MARKER")
+    if marker:
+        with open(marker, "w", encoding="utf-8") as handle:
+            handle.write(str(os.getpid()))
+            handle.flush()
+    stop = {"signal": None}
+
+    def _stop(signum, frame) -> None:
+        stop["signal"] = signum
+
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+    path = state_path()
+    while stop["signal"] is None:
+        time.sleep(0.05)
+        try:
+            state = ms.read_state(path)
+        except (OSError, ValueError):
+            continue
+        current = _event_snapshot(state)
+        if current != previous:
+            _emit_events(previous, current)
+            previous = current
+    name = signal.Signals(stop["signal"]).name
+    print("Got %s, exiting." % name, flush=True)
+    return 0
+
+
+# --- entry point -----------------------------------------------------------------------------
+
+_COMMANDS = {
+    "info": cmd_info,
+    "get-default-sink": cmd_get_default_sink,
+    "list": cmd_list,
+    "load-module": cmd_load_module,
+    "unload-module": cmd_unload_module,
+    "move-sink-input": cmd_move_sink_input,
+    "set-default-sink": cmd_set_default_sink,
+    "subscribe": cmd_subscribe,
+}
+
+
+def split_globals(argv: Sequence[str]) -> Tuple[str, List[str]]:
+    fmt = "text"
+    rest: List[str] = []
+    index = 0
+    while index < len(argv):
+        item = argv[index]
+        if item in ("-f", "--format"):
+            if index + 1 >= len(argv):
+                raise PactlError("Invalid argument")
+            fmt = argv[index + 1]
+            index += 2
+        elif item.startswith("--format="):
+            fmt = item.split("=", 1)[1]
+            index += 1
+        elif item.startswith("-f="):
+            fmt = item.split("=", 1)[1]
+            index += 1
+        elif item in ("-s", "--server"):
+            index += 2
+        elif item.startswith("--server="):
+            index += 1
+        else:
+            rest.append(item)
+            index += 1
+    if fmt not in ("json", "text"):
+        raise PactlError("Invalid argument")
+    return fmt, rest
+
+
+def main(argv: Sequence[str]) -> int:
+    try:
+        fmt, rest = split_globals(argv)
+        if not rest:
+            raise PactlError("Invalid argument")
+        command = _COMMANDS.get(rest[0])
+        if command is None:
+            raise PactlError("Invalid argument")
+        return command(fmt, rest)
+    except StateUnavailable as exc:
+        print("Connection failure: %s" % exc, file=sys.stderr)
+        return 1
+    except PactlError as exc:
+        print("Failure: %s" % exc, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
