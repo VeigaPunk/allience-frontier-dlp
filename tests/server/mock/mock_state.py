@@ -123,6 +123,7 @@ def make_stream(index: int, sink: str, format: str = DEFAULT_FORMAT,
         "media.name": media_name,
         "media.class": "Stream/Output/Audio",
         "object.id": str(index),
+        "object.serial": str(index),
     }
     # PipeWire's defaults: the switch is on, but nothing is synthesized without a method.
     mixer = {

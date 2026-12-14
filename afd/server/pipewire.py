@@ -79,8 +79,12 @@ def graph_rates() -> Optional[GraphRates]:
     return GraphRates(default, frozenset(allowed | {default}))
 
 
-def upmix(node_id: str) -> Optional[Upmix]:
-    """The effective upmix settings of a stream node, None when they cannot be read."""
+def upmix(node_id: str, serial: Optional[str] = None) -> Optional[Upmix]:
+    """The effective upmix settings of a stream node, None when they cannot be read.
+
+    Node ids are reused once a node is gone. `serial` (the node's `object.serial`, which never
+    is) makes a node that took over the id of an ended stream read as unknown.
+    """
     output = _run([tool("pw-dump"), node_id])
     if output is None:
         return None
@@ -94,6 +98,10 @@ def upmix(node_id: str) -> Optional[Upmix]:
         if not isinstance(item, dict) or str(item.get("id")) != node_id:
             continue
         info = item.get("info")
+        if serial is not None:
+            props = info.get("props") if isinstance(info, dict) else None
+            if not isinstance(props, dict) or str(props.get("object.serial")) != serial:
+                return None
         params = info.get("params") if isinstance(info, dict) else None
         props = params.get("Props") if isinstance(params, dict) else None
         for entry in props if isinstance(props, list) else ():
@@ -115,15 +123,18 @@ def upmix(node_id: str) -> Optional[Upmix]:
     return None
 
 
-def set_upmix(node_id: str, enabled: bool, timeout_s: float = 1.0) -> bool:
+def set_upmix(node_id: str, enabled: bool, serial: Optional[str] = None,
+              timeout_s: float = 1.0) -> bool:
     """Switch a stream node's upmix and confirm the node reports the new value."""
+    if upmix(node_id, serial) is None:
+        return False
     param = '{ params = [ "channelmix.upmix" %s ] }' % ("true" if enabled else "false")
     if _run([tool("pw-cli"), "set-param", node_id, "Props", param]) is None:
         return False
     # The node applies the parameter in its own process; its reported value follows.
     deadline = time.monotonic() + timeout_s
     while True:
-        current = upmix(node_id)
+        current = upmix(node_id, serial)
         if current is not None and current.enabled == enabled:
             return True
         remaining = deadline - time.monotonic()

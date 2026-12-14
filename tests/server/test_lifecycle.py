@@ -464,6 +464,17 @@ class ServerLifecycleCase(unittest.TestCase):
                          [(30, formats.LAYOUTS["5.1"]), (31, ("FL", "FR"))])
         self.assertEqual(self.snapshot()["streams"][31]["sink"], "speakers")
 
+    def test_stream_that_ends_while_the_tap_opens_does_not_abort_the_capture(self) -> None:
+        with mock.patch.dict(os.environ, {"AFD_MOCK_ENDS_BEFORE_MOVE": "20"}):
+            tap = self.open_tap(TapRequest(mode="system", sink="speakers"))
+        self.assertEqual([stream.index for stream in tap.streams()], [21])
+        self.assertEqual(self.snapshot()["streams"][21]["sink"], CAPTURE_SINK)
+        tap.close()
+        after = self.snapshot()
+        self.assertEqual(after["streams"][21]["sink"], "headphones")
+        self.assertEqual(after["default_sink"], "speakers")
+        self.assertNotIn(CAPTURE_SINK, after["sinks"])
+
     def test_monitor_reports_the_streams_of_the_monitored_sink_only(self) -> None:
         before = self.snapshot()
         tap = self.open_tap(TapRequest(mode="monitor", sink="headphones"))

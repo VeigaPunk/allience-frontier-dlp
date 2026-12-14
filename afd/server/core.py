@@ -428,7 +428,8 @@ class TapHandle:
         label = _label(stream)
         own = shlex.quote(_layout_text(stream.channels, stream.channel_map))
         node = stream.properties.get("object.id", "")
-        settings = pipewire.upmix(node) if node else None
+        serial = stream.properties.get("object.serial")
+        settings = pipewire.upmix(node, serial) if node else None
         if settings is None:
             if not self._upmix_unknown:
                 self._upmix_unknown = True
@@ -446,7 +447,7 @@ class TapHandle:
             "operation": "disable-upmix", "stream": stream.index, "node": node,
         }
         journal.save()
-        switched = pipewire.set_upmix(node, False)
+        switched = pipewire.set_upmix(node, False, serial)
         journal.data["pending"] = None
         journal.save()
         if not switched:
@@ -720,7 +721,8 @@ def _restore(client: PulseClient, journal: Journal) -> RestoreReport:
             if stream is not None:
                 node = stream.properties.get("object.id", "")
                 with _restore_step(journal, "enable-upmix", stream=stream.index, node=node):
-                    switched = bool(node) and pipewire.set_upmix(node, True)
+                    switched = bool(node) and pipewire.set_upmix(
+                        node, True, stream.properties.get("object.serial"))
                 if not switched:
                     restore_failed = True
                     warnings.append(
@@ -914,7 +916,12 @@ def open_tap(request: TapRequest) -> TapHandle:
             # left behind on the previous default.
             _set_default(client, journal, capture_name)
         for stream in to_capture:
-            handle._capture(stream)
+            try:
+                handle._capture(stream)
+            except MissingDependency:
+                # A stream that ended while the tap was opening is not a failed capture.
+                if any(item.index == stream.index for item in client.streams()):
+                    raise
         handle._start_watch()
         return handle
     except Exception:

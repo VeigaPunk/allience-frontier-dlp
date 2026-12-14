@@ -584,6 +584,11 @@ def cmd_move_sink_input(fmt: str, rest: List[str]) -> int:
     if len(rest) < 3 or not rest[1].isdigit():
         raise PactlError("Invalid argument")
     stream_index = int(rest[1])
+    # A short-lived stream can end between being listed and being moved.
+    if str(stream_index) in os.environ.get("AFD_MOCK_ENDS_BEFORE_MOVE", "").split(","):
+        with ms.state_transaction(state_path()) as state:
+            state["sink_inputs"] = [item for item in state.get("sink_inputs", [])
+                                    if int(item["index"]) != stream_index]
     with ms.state_transaction(state_path()) as state:
         stream = ms.find_stream(state, stream_index)
         if stream is None:
