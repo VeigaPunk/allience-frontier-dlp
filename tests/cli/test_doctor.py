@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import afd
 from afd import cli
 from afd.contracts import Toolchain
 
@@ -31,7 +32,11 @@ class DoctorTests(unittest.TestCase):
         else:
             server.list_sinks = mock.Mock(side_effect=sinks_error)
         stdout = io.StringIO()
-        with mock.patch.dict(sys.modules, {"afd.capture": capture, "afd.server": server}):
+        # `from . import capture` takes the attribute of the afd package when the real
+        # package was imported earlier in the process, so both places are replaced.
+        with mock.patch.dict(sys.modules, {"afd.capture": capture, "afd.server": server}), \
+                mock.patch.object(afd, "capture", capture, create=True), \
+                mock.patch.object(afd, "server", server, create=True):
             with contextlib.redirect_stdout(stdout):
                 status = cli.main(["doctor", "--json"])
         return status, json.loads(stdout.getvalue())
