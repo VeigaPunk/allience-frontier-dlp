@@ -18,7 +18,7 @@ from unittest import mock
 
 from afd import contracts, runner, session
 
-from .scratch import scratch_root
+from ..scratch import scratch_root
 
 
 SCRATCH = scratch_root("session-tests")
@@ -29,15 +29,16 @@ class FakeServer:
         self.state_name = state_name
         self.calls = []
         self.repairs = 0
+        self.repair_warnings = []
 
     def state(self) -> str:
         self.calls.append("state")
         return self.state_name
 
-    def repair(self) -> object:
+    def repair(self) -> contracts.RestoreReport:
         self.calls.append("repair")
         self.repairs += 1
-        return object()
+        return contracts.RestoreReport(warnings=tuple(self.repair_warnings))
 
 
 class SessionTests(unittest.TestCase):
@@ -645,7 +646,7 @@ class SessionTests(unittest.TestCase):
         code, text, err = self._run_text(session.stop)
         self.assertEqual(code, int(contracts.Exit.CAPTURE_FAILED))
         self.assertEqual(text, "")
-        self.assertEqual(err, "recorder exited\n")
+        self.assertEqual(err, "afd: recorder exited\n")
         self.assertIsNone(session._load_state())
 
         state = self._write_state("failed-json")
@@ -696,6 +697,26 @@ class SessionTests(unittest.TestCase):
         self.assertIsNone(session._load_state())
         self.assertEqual(state["session_id"], "dead")
 
+        # The dead worker had opened its tap and recorded: stop says where that capture is.
+        state = self._write_state("dead-recording", pid=999999, start="1")
+        master = self.runtime / "afd-master-test.caf"
+        master.write_bytes(b"caff")
+        session._ready_path("dead-recording").write_text(str(master), encoding="utf-8")
+        with self._server_patch(fake):
+            code, text, err = self._run_text(session.stop)
+            self.assertEqual((code, text), (int(contracts.Exit.OK), "repaired\n"))
+            self.assertIn("afd trim %s" % master, err)
+            self._write_state("dead-recording", pid=999999, start="1")
+            code, payload, err = self._run_json(session.stop, True)
+        self.assertEqual(payload["master_path"], str(master))
+        self.assertEqual(err, "")
+        master.write_bytes(b"")
+        self._write_state("dead-recording", pid=999999, start="1")
+        with self._server_patch(fake):
+            code, text, err = self._run_text(session.stop)
+        self.assertEqual((text, err), ("repaired\n", ""), "an empty master is nothing to recover")
+        fake.repairs = 1
+
         state = self._write_state("dead-json", pid=999999, start="1")
         with self._server_patch(fake):
             code, payload, err = self._run_json(session.stop, True)
@@ -707,6 +728,21 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(payload["session_id"], state["session_id"])
         self.assertEqual(fake.repairs, 2)
         self.assertIsNone(session._load_state())
+
+    def test_stop_says_what_the_repair_could_not_put_right(self) -> None:
+        warning = "stream 7 is on speakers instead of restored sink headphones"
+        fake = FakeServer("stale")
+        fake.repair_warnings = [warning]
+        self._write_state("dead", pid=999999, start="1")
+        with self._server_patch(fake):
+            code, text, err = self._run_text(session.stop)
+            self.assertEqual((code, text), (int(contracts.Exit.OK), "repaired\n"))
+            self.assertEqual(err, "afd: warning: %s\n" % warning)
+
+            self._write_state("dead", pid=999999, start="1")
+            code, payload, err = self._run_json(session.stop, True)
+        self.assertEqual(payload["warnings"], [warning])
+        self.assertEqual(err, "")
 
     def test_stop_without_state_and_inactive_server_raises_not_active(self) -> None:
         fake = FakeServer("inactive")
@@ -809,18 +845,18 @@ class SessionTests(unittest.TestCase):
 
         def capture(arguments, on_open):
             seen.append(marker.exists())
-            on_open(object())
-            seen.append(marker.exists())
+            on_open(Path("/music/afd-master-test.caf"))
+            seen.append(marker.read_text(encoding="utf-8"))
             return {"outputs": [{"path": "/music/take.flac"}]}
 
         def fail(arguments, on_open):
-            on_open(object())
+            on_open(Path("/music/afd-master-test.caf"))
             raise contracts.CaptureFailed("the recorder died")
 
         with mock.patch.object(session, "_notify", side_effect=lambda *a: notifications.append(a)):
             self._write_state("announce")
             self.assertEqual(session.worker("announce", [], capture), 0)
-            self.assertEqual(seen, [False, True])
+            self.assertEqual(seen, [False, "/music/afd-master-test.caf"])
             self.assertFalse(marker.exists(), "a finished capture still looks open")
 
             self._write_state("announce")

@@ -54,19 +54,26 @@ _WIDE_SINK_MODES = ("system", "exec")
 
 _CAPTURE_LOCK_NAME = "cli-capture.lock"
 
-# The recorder writes its master as CAF whatever the name says; the name says so too, because
-# an unfinished capture is recovered from this file by hand (`afd trim master-….caf`).
-_MASTER_NAME = "master-%s.caf"
+# The master of a capture: CAF, named so that someone who finds it after a crash knows what
+# it is and when it was recorded.
+_MASTER_NAME = "afd-master-%s-%s.caf"
 
 # `afd run` starts its program once the recorder reports progress, or after this long.
 _RECORDER_READY_TIMEOUT_S = 5.0
+
+# `afd run` records silence before it starts its program and after the program exited. Each
+# has to be longer than the shortest silence trimming removes (`min_silence_s`), by this
+# much, or it would stay in the file as if it were program. The silence after the program also
+# lets what the program handed to the server just before it exited arrive.
+_EDGE_MARGIN_S = 0.15
 
 # Categories Python itself hides from end users by default.
 _DEVELOPER_WARNINGS = (DeprecationWarning, PendingDeprecationWarning, ImportWarning, ResourceWarning)
 
 
 class CaptureAborted(AfdError):
-    """A second SIGINT requested an abort without post-processing."""
+    """The user ended the capture without wanting its file: a stop before recording began, or
+    a second SIGINT."""
 
 
 @dataclass(frozen=True)
@@ -91,6 +98,7 @@ class CaptureSummary:
     command_exit_status: Optional[int] = None
     restore: RestoreReport = RestoreReport()
     select: Optional[str] = None        # layout handed to post-processing as PostOptions.select
+    mono_program: bool = False          # `select` counts a mono stream as both front channels
     warnings: Tuple[str, ...] = ()      # tap, recorder, restore and post-processing, in that order
 
     @property
@@ -274,6 +282,33 @@ def choose_output_path(
     return candidate
 
 
+def master_path(requested: Optional[str], codec: str) -> Path:
+    """Where the lossless master of a capture is recorded: next to its output.
+
+    Uncompressed surround runs to gigabytes per hour, which the output's file system is
+    expected to hold and the runtime directory, kept in memory on most systems, is not.
+    """
+    target = _requested_file(requested, codec)
+    if target is not None:
+        directory = target.parent
+    elif requested:
+        directory = Path(requested).expanduser().absolute()
+    else:
+        directory = Path.cwd()
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise UsageError("cannot create the output directory %s: %s" % (directory, exc.strerror or exc))
+    if not os.access(str(directory), os.W_OK | os.X_OK):
+        raise UsageError("cannot write to the output directory %s" % directory)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    return directory / (_MASTER_NAME % (stamp, uuid.uuid4().hex[:6]))
+
+
+def kept_master(master: Path) -> str:
+    return "its lossless master is kept: afd trim %s -o OUT turns it into a file" % master
+
+
 # --- manifest context -----------------------------------------------------------------------
 
 def _source_context(
@@ -301,6 +336,18 @@ def _capture_context(result: CaptureResult) -> Dict[str, Any]:
     return value
 
 
+def _played_channels(stream: Stream) -> Tuple[str, ...]:
+    """The channels of the capture sink a stream's audio lands on."""
+    # A mono stream is played on both front channels, not on the centre it is labelled with.
+    if tuple(stream.channel_map) == ("mono",):
+        return ("FL", "FR")
+    return tuple(stream.channels)
+
+
+def has_mono_program(streams: Sequence[Stream]) -> bool:
+    return any(tuple(stream.channel_map) == ("mono",) for stream in streams)
+
+
 def program_select(
     request: TapRequest,
     post: PostOptions,
@@ -318,17 +365,31 @@ def program_select(
         return None
     if not streams or any(not stream.channels for stream in streams):
         return None
-    used = {channel for stream in streams for channel in stream.channels}
+    used = {channel for stream in streams for channel in _played_channels(stream)}
     if not used < set(master_channels):
         return None
     return formats.layout_name([channel for channel in master_channels if channel in used])
 
 
+def _check_select(select: Optional[str], channels: Sequence[str]) -> None:
+    """Refuse a `--select` the capture cannot satisfy while nothing is recorded yet."""
+    if select:
+        missing = [name for name in formats.layout_channels(select) if name not in channels]
+        if missing:
+            raise UsageError("cannot select %s from a %s capture: it has no %s channel" % (
+                select, formats.layout_name(channels), ", ".join(missing)))
+
+
 # --- signals and the `run` child -------------------------------------------------------------
 
 @contextmanager
-def _clean_signal_handlers(stop: threading.Event, finishing: List[bool]) -> Iterator[None]:
-    """First signal requests a clean stop; a second SIGINT aborts promptly."""
+def _clean_signal_handlers(stop: threading.Event, phase: List[str]) -> Iterator[None]:
+    """What SIGINT, SIGTERM and SIGHUP do in each phase of a capture.
+
+    opening    nothing is recorded yet: give up at once, also out of a wait for the target.
+    recording  the first signal asks the recorder to finish; a second SIGINT aborts.
+    closing    routing is being restored: never interrupted.
+    """
     if threading.current_thread() is not threading.main_thread():
         yield
         return
@@ -337,9 +398,9 @@ def _clean_signal_handlers(stop: threading.Event, finishing: List[bool]) -> Iter
 
     def handler(signum: int, frame: Any) -> None:
         stop.set()
-        if finishing[0]:
-            return
-        if signum == signal.SIGINT:
+        if phase[0] == "opening":
+            raise CaptureAborted("stopped before the capture started; nothing was recorded")
+        if phase[0] == "recording" and signum == signal.SIGINT:
             interrupts[0] += 1
             if interrupts[0] > 1:
                 raise CaptureAborted("capture aborted by a second interrupt")
@@ -370,7 +431,10 @@ def _parent_death_signal(parent_pid: int) -> None:
 
 def _start_command(command: Sequence[str], sink_name: str) -> subprocess.Popen:
     env = os.environ.copy()
+    # PULSE_SINK routes a client of the PulseAudio protocol; PIPEWIRE_NODE routes one that
+    # talks to PipeWire directly (mpv, SDL, the PipeWire ALSA plugin), which ignores the former.
     env["PULSE_SINK"] = sink_name
+    env["PIPEWIRE_NODE"] = sink_name
     parent_pid = os.getpid()
 
     def prepare_child() -> None:
@@ -413,16 +477,19 @@ class _Command:
     """The program `afd run` plays into the capture sink.
 
     It starts only when the recorder reports progress: whatever a program plays before the
-    recorder is attached to the sink is lost. The thread that starts it also waits for it,
-    because Linux sends the parent-death signal when the starting thread ends, not the process.
+    recorder is attached to the sink is lost. `edge_s` of silence is recorded before it starts
+    and after it exited. The thread that starts it also waits for it, because Linux sends the
+    parent-death signal when the starting thread ends, not the process.
     """
 
-    def __init__(self, argv: Sequence[str], sink_name: str, stop: threading.Event) -> None:
+    def __init__(self, argv: Sequence[str], sink_name: str, stop: threading.Event, edge_s: float) -> None:
         if not sink_name:
             raise CaptureFailed("exec tap did not provide a capture sink")
         self.status: Optional[int] = None
         self.error: Optional[AfdError] = None
         self.recording = threading.Event()
+        self._edge_s = edge_s
+        self._finished = threading.Event()
         self._argv = list(argv)
         self._sink_name = sink_name
         self._stop = stop
@@ -434,6 +501,7 @@ class _Command:
 
     def _run(self) -> None:
         self.recording.wait(_RECORDER_READY_TIMEOUT_S)
+        self._finished.wait(self._edge_s)
         with self._guard:
             if self._cancelled:
                 return
@@ -443,6 +511,7 @@ class _Command:
                 self.error = exc
         if self._child is not None:
             self.status = self._child.wait()
+            self._finished.wait(self._edge_s)
         self._stop.set()
 
     def finish(self) -> None:
@@ -450,6 +519,7 @@ class _Command:
         with self._guard:
             self._cancelled = True
             child = self._child
+        self._finished.set()
         self.recording.set()
         if child is not None:
             _stop_command(child)
@@ -465,13 +535,14 @@ def run_capture(
     command: Optional[Sequence[str]] = None,
     stop: Optional[threading.Event] = None,
     on_progress: Optional[Callable[[Any], None]] = None,
-    on_open: Optional[Callable[[Any], None]] = None,
+    on_open: Optional[Callable[[Path], None]] = None,
     warn: Optional[Callable[[str], None]] = None,
 ) -> CaptureSummary:
     """Run open_tap -> record -> Tap.close() -> process and keep the master on any failure.
 
-    `on_open` is called once the tap is open, before recording starts. `warn` receives every
-    warning as soon as it is known; all of them are also returned in the summary.
+    `on_open` is called with the master's path once the tap is open, before recording
+    starts. `warn` receives every warning as soon as it is known; all of them are also
+    returned in the summary.
     """
     from . import capture as capture_package
     from . import post as post_package
@@ -496,21 +567,23 @@ def run_capture(
     stop_event = stop if stop is not None else threading.Event()
     tap = None
     program: Optional[_Command] = None
-    master = runtime_dir() / (_MASTER_NAME % uuid.uuid4().hex)
+    master = master_path(options.output, options.post.codec)
     result: Optional[CaptureResult] = None
     streams: Tuple[Stream, ...] = ()
     tap_warnings: Tuple[str, ...] = ()
     restore = RestoreReport()
-    finishing = [False]
+    phase = ["opening"]
     try:
         try:
-            with capture_lock(), _clean_signal_handlers(stop_event, finishing):
+            with capture_lock(), _clean_signal_handlers(stop_event, phase):
                 try:
                     tap = server_package.open_tap(options.tap)
+                    phase[0] = "recording"
                     for message in tap.warnings:
                         note(message)
+                    _check_select(options.post.select, tap.channels)
                     if on_open is not None:
-                        on_open(tap)
+                        on_open(master)
                     request = CaptureRequest(
                         source=tap.source,
                         spec=tap.spec,
@@ -523,7 +596,8 @@ def run_capture(
                     )
                     progress = on_progress
                     if command is not None:
-                        program = _Command(command, tap.sink_name or "", stop_event)
+                        edge = _EDGE_MARGIN_S + (options.post.min_silence_s if options.post.trim else 0.0)
+                        program = _Command(command, tap.sink_name or "", stop_event, edge)
 
                         def progress(item: Any) -> None:
                             program.recording.set()
@@ -531,19 +605,22 @@ def run_capture(
                                 on_progress(item)
 
                     result = capture_package.record(request, stop_event, on_progress=progress)
-                    # Read while the tap is still open: closing it moves the streams away.
-                    streams = tuple(tap.streams())
-                    tap_warnings = tuple(tap.warnings)
                 finally:
-                    finishing[0] = True
+                    phase[0] = "closing"
                     try:
                         if program is not None:
                             program.finish()
                     finally:
                         if tap is not None:
                             restore = tap.close()
-        except CaptureAborted:
-            raise CaptureAborted("capture aborted; master kept at %s" % master)
+                            # Complete only now: the tap keeps finding streams and
+                            # collecting warnings until it is closed.
+                            streams = tuple(tap.streams())
+                            tap_warnings = tuple(tap.warnings)
+        except CaptureAborted as exc:
+            if master.exists():
+                raise CaptureAborted("capture aborted; %s" % kept_master(master))
+            raise exc
 
         # Routing is restored from here on, whatever post-processing does.
         if program is not None and program.error is not None:
@@ -568,8 +645,10 @@ def run_capture(
     except CaptureAborted:
         raise
     except BaseException:
+        for message in itertools.chain(tap_warnings, restore.warnings):
+            note(message)
         if master.exists():
-            note("the capture was not finished; its lossless master is kept at %s" % master)
+            note("the capture was not finished; %s" % kept_master(master))
         raise
     if not options.keep_master:
         try:
@@ -585,5 +664,6 @@ def run_capture(
         command_exit_status=program.status if program is not None else None,
         restore=restore,
         select=select,
+        mono_program=bool(select) and not options.post.select and has_mono_program(streams),
         warnings=tuple(seen),
     )

@@ -28,7 +28,7 @@ from unittest import mock
 import afd
 from afd import cli, contracts, formats
 
-from .scratch import scratch_root
+from ..scratch import scratch_root
 
 SCRATCH_ROOT = scratch_root("command-tests")
 RATE = 48000
@@ -106,11 +106,17 @@ class _FakeTap:
         self.restore_warnings = ()
         self.close_calls = 0
         self._streams = (_stream(),)
+        # What the tap learns only while it is open: complete once it is closed.
+        self.late_streams = ()
+        self.late_warnings = ()
 
     def streams(self):
         return self._streams
 
     def close(self):
+        if not self.close_calls:
+            self._streams += tuple(self.late_streams)
+            self.warnings += tuple(self.late_warnings)
         self.close_calls += 1
         return contracts.RestoreReport(streams_restored=1, warnings=tuple(self.restore_warnings))
 
@@ -316,8 +322,8 @@ class JsonOutputTests(_CliCase):
         )
 
         master = Path(payload["master_path"])
-        self.assertEqual(master.parent, self.runtime)
-        self.assertEqual(master.suffix, ".caf")
+        self.assertEqual(master.parent, self.out_dir, "the master is recorded next to its output")
+        self.assertRegex(master.name, r"^afd-master-\d{8}-\d{6}-[0-9a-f]+\.caf$")
         self.assertEqual(payload["capture"]["master_path"], str(master))
         self.assertEqual(payload["capture"]["layout"], "stereo")
         self.assertEqual(payload["capture"]["spec"], {"format": "s16le", "rate": RATE, "channels": 2})
@@ -529,7 +535,7 @@ class RecordFlowTests(_CliCase):
         self.assertTrue(payload["master_kept"])
         self.assertTrue(master.is_file())
         self.assertEqual(master.read_bytes(), b"fake master")
-        self.assertEqual(master.parent, self.runtime)
+        self.assertEqual(master.parent, self.out_dir)
 
     def test_post_failure_keeps_master_and_closes_tap(self):
         out = self.out_dir / "failed.flac"
@@ -623,7 +629,8 @@ class TrimTests(_CliCase):
         self.assertTrue(stdout.splitlines()[0].startswith("file:"))
         self.assertIn(str(expected), stdout.splitlines()[0])
         self.assertIn(str(expected) + ".json", stdout)
-        self.assertIn("stereo declared, stereo effective", stdout)
+        self.assertRegex(stdout, r"(?m)^format: +flac, 24-bit, stereo, 48000 Hz$")
+        self.assertRegex(stdout, r"(?m)^FL +-3\.0 +-9\.0 +yes +75\.0%$")
 
     def test_trim_missing_input_exits_not_found(self):
         missing = self.out_dir / "absent.wav"

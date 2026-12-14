@@ -233,7 +233,8 @@ def _capture_running() -> bool:
     return capture_running()
 
 
-def _repair_server() -> None:
+def _repair_server() -> List[str]:
+    """Repair the audio server; return what the repair could not put right."""
     # A repair unloads afd's modules and moves streams back: never under a live capture.
     if _capture_running():
         raise contracts.Busy("another afd capture is running")
@@ -242,7 +243,8 @@ def _repair_server() -> None:
         raise contracts.MissingDependency(
             "afd.server is not installed; cannot repair the audio server"
         )
-    module.repair()
+    report = module.repair()
+    return [" ".join(str(item).split()) for item in getattr(report, "warnings", ())]
 
 
 # --- notifications --------------------------------------------------------------------------
@@ -439,9 +441,25 @@ def _result_for_session(path: Path, session_id: str) -> Optional[Dict[str, Any]]
     return result
 
 
+def _orphaned_master(state: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """The master a dead worker left behind, when it recorded anything."""
+    session_id = _state_session_id(state) if state is not None else ""
+    if not session_id:
+        return None
+    try:
+        recorded = _ready_path(session_id).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    try:
+        return recorded if recorded and os.path.getsize(recorded) > 0 else None
+    except OSError:
+        return None
+
+
 def _report_repaired(
     state: Optional[Mapping[str, Any]],
     json_output: bool,
+    warnings: Sequence[str] = (),
 ) -> int:
     payload: Dict[str, Any] = {
         "state": "inactive",
@@ -450,7 +468,11 @@ def _report_repaired(
         "exit_code": int(contracts.Exit.OK),
         "message": "repaired",
         "outputs": [],
+        "warnings": list(warnings),
     }
+    master = _orphaned_master(state)
+    if master:
+        payload["master_path"] = master
     if state is not None:
         session_id = _state_session_id(state)
         pid, _ = _state_identity(state)
@@ -463,6 +485,11 @@ def _report_repaired(
         _emit_json(payload)
     else:
         print("repaired")
+        for warning in warnings:
+            print("afd: warning: %s" % warning, file=sys.stderr)
+        if master:
+            print("afd: the capture that was running is unfinished; its lossless master is kept: "
+                  "afd trim %s -o OUT turns it into a file" % master, file=sys.stderr)
     return int(contracts.Exit.OK)
 
 
@@ -501,7 +528,7 @@ def _report_result(
     if json_output:
         _emit_json(payload)
     else:
-        print(message, file=sys.stderr)
+        print("afd: %s" % message, file=sys.stderr)
     return exit_code
 
 
@@ -523,7 +550,7 @@ def _report_timeout(state: Mapping[str, Any], json_output: bool) -> int:
     if json_output:
         _emit_json(payload)
     else:
-        print(message, file=sys.stderr)
+        print("afd: %s" % message, file=sys.stderr)
     return int(contracts.Exit.FAILURE)
 
 
@@ -646,18 +673,17 @@ def _stop_locked(json_output: bool) -> int:
                 raise contracts.NotActive("no background capture is running")
             if server_state == "active":
                 raise contracts.Busy("another afd capture is active")
-            _repair_server()
-            return _report_repaired(None, json_output)
-        _repair_server()
+            return _report_repaired(None, json_output, _repair_server())
+        warnings = _repair_server()
         _remove(_state_path())
-        return _report_repaired(None, json_output)
+        return _report_repaired(None, json_output, warnings)
 
     session_id = _state_session_id(state)
     pid, start = _state_identity(state)
     if not session_id or pid <= 0:
-        _repair_server()
+        warnings = _repair_server()
         _remove(_state_path())
-        return _report_repaired(state, json_output)
+        return _report_repaired(state, json_output, warnings)
 
     result_path = _state_result_path(state, session_id)
     result = _result_for_session(result_path, session_id)
@@ -672,9 +698,9 @@ def _stop_locked(json_output: bool) -> int:
         if _state_alive(state):
             return _report_timeout(state, json_output)
 
-    _repair_server()
+    warnings = _repair_server()
     _remove(_state_path())
-    return _report_repaired(state, json_output)
+    return _report_repaired(state, json_output, warnings)
 
 
 def start(arguments: Sequence[str], json_output: bool = False) -> int:
@@ -760,11 +786,12 @@ def _announce(result: Mapping[str, Any]) -> None:
 def worker(
     session_id: str,
     arguments: Sequence[str],
-    execute: Callable[[Sequence[str], Callable[[Any], None]], Mapping[str, Any]],
+    execute: Callable[[Sequence[str], Callable[[Path], None]], Mapping[str, Any]],
 ) -> int:
     """Run one background capture and record its summary for `stop`.
 
-    `execute(arguments, on_open)` runs the capture and calls `on_open` once the tap is open.
+    `execute(arguments, on_open)` runs the capture and calls `on_open` with the path of its
+    master once the tap is open.
     """
     deadline = time.monotonic() + _WORKER_START_TIMEOUT_S
     while True:
@@ -778,8 +805,10 @@ def worker(
     result_path = _state_result_path(state, session_id)
     ready_path = _ready_path(session_id)
 
-    def ready(tap: Any = None) -> None:
-        ready_path.write_bytes(b"")
+    def ready(master: Optional[Path] = None) -> None:
+        # Names the master, so that a stop after this worker was killed can say where the
+        # unfinished capture is.
+        ready_path.write_text(str(master) if master is not None else "", encoding="utf-8")
 
     started_at = time.time()
     summary: Dict[str, Any] = {}

@@ -124,11 +124,11 @@ if ((${#missing[@]})); then
 fi
 
 missing=()
-for dep in parec pw-record playerctl; do
+for dep in parec pw-record pw-dump pw-cli pw-metadata notify-send; do
   command -v "$dep" >/dev/null 2>&1 || missing+=("$dep")
 done
 if ((${#missing[@]})); then
-  printf 'note: optional tools not installed: %s\n' "${missing[*]}" >&2
+  printf 'note: optional tools not installed: %s (afd doctor says what each is for)\n' "${missing[*]}" >&2
 fi
 
 if [[ -e $target || -L $target ]] && ! is_our_launcher "$target"; then

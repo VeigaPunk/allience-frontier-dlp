@@ -8,9 +8,10 @@ stereo there too: no centre, LFE or rear channel is invented on the way. ``--sys
 from __future__ import annotations
 
 import shlex
+import shutil
 
-from .support import (RATE, LiveCase, capture_args, live_only, player_command,
-                      private_server_only, program_source)
+from .support import (FFMPEG, RATE, LiveCase, capture_args, live_only, player_command,
+                      program_source)
 
 
 @live_only
@@ -49,6 +50,31 @@ class StereoProgramTests(LiveCase):
         self.assertEqual([stream["channels"] for stream in manifest["source"]["streams"]], [["FL", "FR"]])
         self.assert_state_restored(before)
 
+    def test_run_captures_a_program_that_talks_to_pipewire_directly(self) -> None:
+        if shutil.which("pw-cat") is None:
+            self.skipTest("needs pw-cat, a player that does not use the PulseAudio protocol")
+        self.load_speakers("stereo")
+        before = self.server_state()
+        output = self.artifacts / "native.flac"
+        render = [FFMPEG, "-nostdin", "-v", "error", "-re", "-f", "lavfi",
+                  "-i", program_source("stereo", 1.5, 2.0, 0.5, amplitude=0.2),
+                  "-ar", str(RATE), "-ac", "2", "-f", "s16le", "-"]
+        play = ["pw-cat", "--playback", "--raw", "--format", "s16", "--rate", str(RATE),
+                "--channels", "2", "--channel-map", "FL,FR", "-"]
+        # Such a program ignores PULSE_SINK; without PIPEWIRE_NODE it would play to the
+        # default sink and the capture would be silent.
+        guarded = 'test "$PIPEWIRE_NODE" = %s || exit 97; %s | %s' % (
+            shlex.quote(self.capture_sink), shlex.join(render), shlex.join(play))
+        finished = self.cli_ok(
+            ["run", "--no-listen", "--codec", "flac", "-o", str(output), "--json", "--", "sh", "-c", guarded])
+        summary = self.summary(finished)
+
+        self.assertEqual(summary["command_exit_status"], 0)
+        self.assertEqual(summary["select"], "stereo")
+        audio, _probe, _manifest = self.assert_capture(output, "stereo", "exec")
+        self.assert_channel_isolation(audio, "stereo")
+        self.assert_state_restored(before)
+
     def test_start_then_stop_writes_the_capture(self) -> None:
         self.load_speakers("stereo")
         before = self.server_state()
@@ -81,8 +107,7 @@ class StereoProgramTests(LiveCase):
         self.assertEqual(self.status()["state"], "inactive")
         self.assert_state_restored(before)
 
-    @private_server_only
-    def test_listen_keeps_the_program_on_the_speakers(self) -> None:
+    def test_listen_keeps_the_program_audible_on_the_default_output(self) -> None:
         self.load_speakers("stereo")
         player = self.start_player("stereo", lead=5.0, program=2.0, tail=5.0, amplitude=0.2)
         before = self.server_state()
@@ -91,10 +116,11 @@ class StereoProgramTests(LiveCase):
         running = self.cli_background(capture_args(
             "record", ["--app", self.base], output, "--stop-after-silence", "0.7"))
         attached = self.wait_recording(self.capture_sink + ".monitor", running)
-        # The program left the speakers for the capture sink; something must play it back there.
+        # The program left its sink for the capture sink; afd must play it on the default
+        # output meanwhile, or the user hears nothing.
         self.assertEqual(self.stream_sink(self.base), self.capture_sink)
-        self.assertTrue(self.other_streams_on(self.speakers, self.base),
-                        "nothing feeds the speakers while the program is captured")
+        self.assertTrue(self.other_streams_on(self.default_out, self.base),
+                        "nothing plays on the default output while the program is captured")
         self.assert_recording_before_program(player, attached)
         self.finish(running)
 

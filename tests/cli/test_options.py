@@ -29,7 +29,7 @@ from afd.contracts import (
 )
 from afd.runner import RunOptions
 
-from .scratch import scratch_root
+from ..scratch import scratch_root
 
 SCRATCH_ROOT = scratch_root("option-tests")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -347,6 +347,8 @@ class PostOptionTests(_CliTestCase):
     def test_contradictory_post_options_are_refused_before_a_capture(self):
         cases = (
             ("--fold", "--downmix", "stereo"),
+            ("--select", "stereo", "--fold"),
+            ("--select", "stereo", "--downmix", "mono"),
             ("--split", "--no-trim"),
             ("--gap", "0"),
         )

@@ -43,9 +43,10 @@ from afd.contracts import (
     SampleSpec,
     Stream,
     TapRequest,
+    UsageError,
 )
 
-from .scratch import scratch_root
+from ..scratch import scratch_root
 
 BASE = scratch_root("runner-tests")
 MODULE_NAMES = ("afd.server", "afd.capture", "afd.post")
@@ -268,6 +269,10 @@ class _RunnerTestCase(unittest.TestCase):
             self._saved_env[key] = os.environ.get(key, _MISSING)
             os.environ[key] = value
         self._saved_handlers = {signum: signal.getsignal(signum) for signum in SIGNALS}
+        # Tests that start a command do not wait out the silence recorded around it.
+        margin = mock.patch.object(runner, "_EDGE_MARGIN_S", 0.0)
+        margin.start()
+        self.addCleanup(margin.stop)
         self._saved_modules = {name: sys.modules.get(name, _MISSING) for name in MODULE_NAMES}
         self._saved_attrs = {name: getattr(afd, name, _MISSING) for name in PACKAGE_NAMES}
         self._child_pids: List[int] = []
@@ -299,7 +304,7 @@ class _RunnerTestCase(unittest.TestCase):
             "backend": "auto",
             "duration_s": None,
             "stop_after_silence_s": None,
-            "post": PostOptions(trim=True, codec="flac", bits=24),
+            "post": PostOptions(trim=True, codec="flac", bits=24, min_silence_s=0.0),
             "silence_threshold_db": -80.0,
             "output": str(self.scratch / "dest" / "take"),
             "keep_master": False,
@@ -409,8 +414,8 @@ class RunnerPipelineTests(_RunnerTestCase):
         self.assertEqual(request.source, fakes.tap.source)
         self.assertEqual(request.spec, fakes.tap.spec)
         self.assertEqual(request.channels, ("FL", "FR"))
-        self.assertEqual(request.master_path.parent, Path(os.environ["AFD_RUNTIME_DIR"]))
-        self.assertTrue(request.master_path.name.startswith("master-"))
+        self.assertEqual(request.master_path.parent, expected_output.parent)
+        self.assertTrue(request.master_path.name.startswith("afd-master-"))
         self.assertEqual(request.master_path.suffix, ".caf")
         self.assertEqual(request.backend, options.backend)
         self.assertEqual(request.duration_s, options.duration_s)
@@ -525,6 +530,47 @@ class RunnerPipelineTests(_RunnerTestCase):
         )
 
 
+class MasterLocationTests(_RunnerTestCase):
+    def test_master_is_recorded_where_the_output_goes(self) -> None:
+        music = self.scratch / "music"
+        music.mkdir()
+        cases = (
+            (str(music / "take.flac"), music),
+            (str(music / "take"), music),
+            (str(music), music),
+            (str(self.scratch / "new" / "dir") + os.sep, self.scratch / "new" / "dir"),
+            (str(self.scratch / "new2" / "take.flac"), self.scratch / "new2"),
+        )
+        for requested, directory in cases:
+            with self.subTest(requested=requested):
+                master = runner.master_path(requested, "flac")
+                self.assertEqual(master.parent, directory)
+                self.assertTrue(directory.is_dir())
+                self.assertFalse(master.exists())
+
+        previous = os.getcwd()
+        os.chdir(str(music))
+        try:
+            self.assertEqual(runner.master_path(None, "flac").parent, music)
+        finally:
+            os.chdir(previous)
+        self.assertNotEqual(runner.master_path(None, "flac"), runner.master_path(None, "flac"))
+
+    @unittest.skipIf(os.geteuid() == 0, "root can write anywhere")
+    def test_unwritable_output_directory_is_refused_before_the_capture(self) -> None:
+        locked = self.scratch / "locked"
+        locked.mkdir()
+        locked.chmod(0o500)
+        fakes = self._new_fakes()
+        try:
+            with _fake_packages(fakes):
+                with self.assertRaises(UsageError):
+                    runner.run_capture(self._make_options(output=str(locked / "take.flac")))
+        finally:
+            locked.chmod(0o700)
+        self.assertEqual(fakes.events, [])
+
+
 class RunnerLockTests(_RunnerTestCase):
     def test_lock_is_held_while_routing_is_changed_and_free_for_post_processing(self) -> None:
         fakes = self._new_fakes()
@@ -555,7 +601,7 @@ class RunnerLockTests(_RunnerTestCase):
                 runner.run_capture(self._make_options())
 
         self.assertEqual(fakes.events, [])
-        self.assertEqual(list(Path(os.environ["AFD_RUNTIME_DIR"]).glob("master-*")), [])
+        self.assertEqual(list((self.scratch / "dest").glob("afd-master-*")), [])
 
     def test_lock_is_released_when_the_recorder_fails(self) -> None:
         fakes = self._new_fakes()
@@ -593,6 +639,52 @@ class RunnerSignalTests(_RunnerTestCase):
         request = fakes.record_calls[0][0]
         self.assertFalse(request.master_path.exists())
         self.assertFalse(summary.master_kept)
+
+    def test_signal_while_still_opening_gives_up_at_once(self) -> None:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=signum):
+                fakes = self._new_fakes()
+                waited: List[float] = []
+
+                def wait_for_the_target(request: TapRequest) -> _FakeTap:
+                    # Like `--wait`: the server waits for a stream that never starts.
+                    fakes.events.append("open_tap")
+                    started = time.monotonic()
+                    try:
+                        threading.Timer(0.1, os.kill, (os.getpid(), signum)).start()
+                        time.sleep(10.0)
+                    finally:
+                        waited.append(time.monotonic() - started)
+                    return fakes.tap
+
+                fakes.open_tap = wait_for_the_target
+                with _fake_packages(fakes):
+                    with self.assertRaises(runner.CaptureAborted) as raised:
+                        runner.run_capture(self._make_options())
+
+                self._assert_clean()
+                self.assertLess(waited[0], 5.0, "the stop waited for the target instead of ending")
+                self.assertEqual(fakes.events, ["open_tap"])
+                self.assertIn("nothing was recorded", str(raised.exception))
+                self.assertEqual(list((self.scratch / "dest").glob("afd-master-*")), [])
+                self.assertFalse(runner.capture_running())
+
+    def test_signal_while_routing_is_restored_does_not_interrupt_the_restore(self) -> None:
+        fakes = self._new_fakes()
+        close = fakes.tap.close
+
+        def interrupted_close() -> RestoreReport:
+            os.kill(os.getpid(), signal.SIGINT)
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(0.05)
+            return close()
+
+        fakes.tap.close = interrupted_close
+        with _fake_packages(fakes):
+            summary = runner.run_capture(self._make_options())
+
+        self.assertEqual(fakes.events, ["open_tap", "record", "tap.close", "process"])
+        self.assertEqual(len(summary.outputs), 1)
 
     def test_term_and_hup_finish_cleanly(self) -> None:
         for signum in (signal.SIGTERM, signal.SIGHUP):
@@ -664,7 +756,8 @@ class RunnerCommandTests(_RunnerTestCase):
         pid_file = self.scratch / "child.pid"
         code = (
             "import os, pathlib, sys\n"
-            "pathlib.Path(sys.argv[1]).write_text(os.environ.get('PULSE_SINK', '<missing>'), encoding='utf-8')\n"
+            "pathlib.Path(sys.argv[1]).write_text(os.environ.get('PULSE_SINK', '<missing>') + ' '"
+            " + os.environ.get('PIPEWIRE_NODE', '<missing>'), encoding='utf-8')\n"
             "pathlib.Path(sys.argv[2]).write_text(str(os.getpid()), encoding='utf-8')\n"
             "sys.exit(7)\n"
         )
@@ -688,7 +781,8 @@ class RunnerCommandTests(_RunnerTestCase):
         self._assert_clean()
         self._assert_no_watcher()
         self.assertEqual(fakes.events, ["open_tap", "record", "tap.close", "process"])
-        self.assertEqual(env_file.read_text(encoding="utf-8"), "tap-test-sink")
+        # Both ways a program can be told where to play: PulseAudio protocol and PipeWire.
+        self.assertEqual(env_file.read_text(encoding="utf-8"), "tap-test-sink tap-test-sink")
         pid = self._wait_pid_file(pid_file)
         self.assertTrue(self._pid_gone(pid), "command process %d outlived the capture" % pid)
         self.assertEqual(summary.command_exit_status, 7)
@@ -751,6 +845,41 @@ class RunnerCommandTests(_RunnerTestCase):
 
         self._wait_pid_file(pid_file)
         self.assertEqual(summary.command_exit_status, 0)
+
+    def test_silence_longer_than_trimming_needs_is_recorded_around_the_command(self) -> None:
+        fakes = self._new_fakes()
+        fakes.report_progress_first = False
+        pid_file = self.scratch / "edges.pid"
+        times: Dict[str, float] = {}
+
+        def recorder(
+            request: CaptureRequest,
+            stop: threading.Event,
+            on_progress: Optional[Any],
+        ) -> CaptureResult:
+            times["recording"] = time.monotonic()
+            on_progress(Progress(elapsed_s=0.0, heard_audio=False, silent_for_s=0.0))
+            while not pid_file.exists():
+                time.sleep(0.005)
+            times["started"] = time.monotonic()
+            pid = self._wait_pid_file(pid_file)
+            while Path("/proc/%d" % pid).exists() and not stop.is_set():
+                time.sleep(0.005)
+            times["exited"] = time.monotonic()
+            if not stop.wait(10.0):
+                self.fail("the capture was not stopped after the command exited")
+            times["stopped"] = time.monotonic()
+            return fakes.result(request)
+
+        fakes.record_hook = recorder
+        # Trimming removes a silence only from 0.2 s on: a shorter lead-in or tail would be
+        # kept in the file as part of the program.
+        options = self._make_options(post=PostOptions(min_silence_s=0.2))
+        with _fake_packages(fakes), mock.patch.object(runner, "_EDGE_MARGIN_S", 0.1):
+            runner.run_capture(options, command=self._pid_reporter(pid_file))
+
+        self.assertGreaterEqual(times["started"] - times["recording"], 0.3)
+        self.assertGreaterEqual(times["stopped"] - times["exited"], 0.25)
 
     def test_missing_command_fails_before_the_server_is_touched(self) -> None:
         fakes = self._new_fakes()

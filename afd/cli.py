@@ -4,6 +4,9 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
+import shutil
+import subprocess
 import sys
 import threading
 import traceback
@@ -14,6 +17,7 @@ from . import __version__, formats
 from .config import as_bool, load_config
 from .contracts import (
     AfdError,
+    Analysis,
     CaptureRequest,
     Exit,
     Output,
@@ -21,12 +25,14 @@ from .contracts import (
     TapRequest,
     TargetNotFound,
     UsageError,
+    tool,
 )
 from .runner import (
     CODEC_SUFFIXES,
     CaptureSummary,
     RunOptions,
     choose_output_path,
+    one_line,
     output_dict,
     plain_warnings,
     run_capture,
@@ -172,6 +178,8 @@ def _post_options(args: argparse.Namespace, config: Mapping[str, str]) -> PostOp
     # Contradictions are refused here, before anything is captured, not after the recording.
     if options.fold and options.downmix:
         raise UsageError("--fold and --downmix are mutually exclusive")
+    if options.select and (options.fold or options.downmix):
+        raise UsageError("--select cannot be combined with --fold or --downmix")
     if options.split and not options.trim:
         raise UsageError("--split needs trimming; do not combine it with --no-trim")
     if options.split_gap_s <= 0:
@@ -414,18 +422,17 @@ def _number(value: Optional[float], digits: int = 1) -> str:
     return "-" if value is None else ("%.*f" % (digits, value))
 
 
-def _print_analysis(analysis: Any) -> None:
+def _print_levels(analysis: Analysis, channels: Optional[Sequence[str]] = None) -> None:
+    """Loudness and the per-channel table; `channels` limits the table to those names."""
     loudness = analysis.loudness
-    print("duration:       %.3f s" % analysis.duration_s)
-    print("sample rate:    %d Hz" % analysis.rate)
-    print("layout:         %s declared, %s effective" % (analysis.layout, analysis.effective_layout))
-    print("silence:        %.3f s leading, %.3f s trailing" % (analysis.leading_silence_s, analysis.trailing_silence_s))
     print("loudness:       %s LUFS integrated, %s LU range, %s dBTP true peak" % (
         _number(loudness.integrated_lufs), _number(loudness.range_lu), _number(loudness.true_peak_dbtp)))
     for first, second in analysis.duplicates:
         print("duplicate:      %s and %s carry the same signal" % (first, second))
     print("channel         peak dBFS   RMS dBFS   active   energy")
     for channel in analysis.channels:
+        if channels is not None and channel.name not in channels:
+            continue
         print("%-15s %10s %10s   %-6s %6.1f%%" % (
             channel.name,
             _number(channel.peak_dbfs),
@@ -435,11 +442,53 @@ def _print_analysis(analysis: Any) -> None:
         ))
 
 
-def _print_output(output: Output) -> None:
+def _print_analysis(analysis: Analysis) -> None:
+    print("duration:       %.3f s" % analysis.duration_s)
+    print("sample rate:    %d Hz" % analysis.rate)
+    print("layout:         %s declared, %s effective" % (
+        analysis.layout, analysis.effective_layout or "none (silent)"))
+    print("silence:        %.3f s leading, %.3f s trailing" % (analysis.leading_silence_s, analysis.trailing_silence_s))
+    if len(analysis.sections) > 1:
+        print("sections:       %s" % ", ".join("%.3f-%.3f s" % section for section in analysis.sections))
+    _print_levels(analysis)
+
+
+def _print_output(output: Output, source_duration_s: Optional[float], source: str, downmix: bool) -> None:
+    """One written file. Its analysis is of the program in the source's layout, before any
+    channel was dropped or mixed, so the table says which of those channels the file holds."""
+    analysis = output.analysis
     print("file:           %s" % output.path)
     if output.manifest_path:
         print("manifest:       %s" % output.manifest_path)
-    print("format:         %s%s" % (output.codec, ", %d-bit" % output.bits if output.bits else ""))
+    print("format:         %s%s, %s, %d Hz" % (
+        output.codec, ", %d-bit" % output.bits if output.bits else "", output.layout, output.rate))
+    length = "%.3f s" % (output.end_s - output.start_s)
+    if source_duration_s is None:
+        print("length:         %s, from %.3f s of the %s" % (length, output.start_s, source))
+    else:
+        print("length:         %s (trimmed: %.3f s before, %.3f s after)" % (
+            length, output.start_s, max(0.0, source_duration_s - output.end_s)))
+    held = [channel.name for channel in analysis.channels]
+    try:
+        kept = formats.layout_channels(output.layout)
+    except ValueError:
+        kept = tuple(held)
+    if downmix:
+        print("mixed down:     from %s; the levels below are from before the mix" % analysis.layout)
+        _print_levels(analysis)
+    elif set(kept) < set(held):
+        print("left out:       %s (no signal)" % ", ".join(name for name in held if name not in kept))
+        _print_levels(analysis, kept)
+    else:
+        _print_levels(analysis)
+
+
+_STOP_REASONS = {
+    "stop-event": "stopped",
+    "duration": "the set duration elapsed",
+    "silence": "silence followed the program",
+    "source-gone": "the source disappeared",
+}
 
 
 def _print_summary(summary: CaptureSummary, args: argparse.Namespace) -> None:
@@ -451,18 +500,18 @@ def _print_summary(summary: CaptureSummary, args: argparse.Namespace) -> None:
     if args.quiet:
         return
     capture = summary.capture
-    print("captured:       %.3f s of %s at %d Hz via %s; stopped by %s" % (
-        capture.duration_s, summary.declared_layout, capture.spec.rate, capture.backend, capture.stop_reason))
-    if summary.select:
-        print("kept channels:  %s (the only channels the program has)" % summary.select)
+    reason = _STOP_REASONS.get(capture.stop_reason, capture.stop_reason)
+    if summary.command_exit_status is not None and capture.stop_reason == "stop-event":
+        reason = "the command exited"
+    print("captured:       %.3f s of %s at %d Hz via %s; %s" % (
+        capture.duration_s, summary.declared_layout, capture.spec.rate, capture.backend, reason))
+    if summary.select and summary.mono_program:
+        print("program:        %s (a mono program plays on both front channels; "
+              "--layout mono records it as one)" % summary.select)
+    elif summary.select:
+        print("program:        %s (the channels the captured streams have)" % summary.select)
     for output in summary.outputs:
-        _print_output(output)
-        if len(summary.outputs) == 1:
-            print("trimmed:        %.3f s before, %.3f s after" % (
-                output.start_s, max(0.0, capture.duration_s - output.end_s)))
-        else:
-            print("section:        %.3f s to %.3f s of the capture" % (output.start_s, output.end_s))
-        _print_analysis(output.analysis)
+        _print_output(output, capture.duration_s, "capture", bool(args.run_options.post.downmix))
     if summary.master_kept:
         print("master:         %s (kept)" % summary.master_path)
     if summary.command_exit_status is not None:
@@ -473,7 +522,7 @@ def _capture_from_args(
     args: argparse.Namespace,
     command: Optional[Sequence[str]] = None,
     stop: Optional[threading.Event] = None,
-    on_open: Optional[Callable[[Any], None]] = None,
+    on_open: Optional[Callable[[Path], None]] = None,
 ) -> CaptureSummary:
     live = _LiveStatus(not args.json and not args.quiet and sys.stderr.isatty())
 
@@ -522,9 +571,7 @@ def _trim(args: argparse.Namespace) -> int:
             sort_keys=True, separators=(",", ":")))
     elif not args.quiet:
         for item in outputs:
-            _print_output(item)
-            print("section:        %.3f s to %.3f s of the input" % (item.start_s, item.end_s))
-            _print_analysis(item.analysis)
+            _print_output(item, None, "input", bool(options.downmix))
     return Exit.OK
 
 
@@ -541,6 +588,18 @@ def _analyze(args: argparse.Namespace) -> int:
     return Exit.OK
 
 
+def _shape(channels: Sequence[str], channel_map: Sequence[str]) -> str:
+    """Layout name, or the server's own position names when they have no ffmpeg name."""
+    return formats.layout_name(channels) if channels else ",".join(channel_map) or "unknown"
+
+
+def _table(rows: Sequence[Sequence[str]]) -> None:
+    widths = [max(len(row[column]) for row in rows) for column in range(len(rows[0]) - 1)]
+    for row in rows:
+        cells = [cell.ljust(width) for cell, width in zip(row, widths)] + [row[-1]]
+        print("  ".join(cells).rstrip())
+
+
 def _devices(args: argparse.Namespace) -> int:
     from . import server
 
@@ -549,59 +608,152 @@ def _devices(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps({"sinks": [dataclasses.asdict(item) for item in sinks], "streams": [dataclasses.asdict(item) for item in streams]}, sort_keys=True, separators=(",", ":")))
         return Exit.OK
-    print("Sinks:")
+    print("Sinks (* = default)")
+    rows = [("", "INDEX", "NAME", "LAYOUT", "RATE", "STATE", "DESCRIPTION")]
     for sink in sinks:
-        layout = formats.layout_name(sink.channels) if sink.channels else "unknown"
-        print("%s %-5d %-32s %-12s %d Hz  %s" % ("*" if sink.is_default else " ", sink.index, sink.name, layout, sink.spec.rate, sink.description))
-    print("Playback streams:")
+        rows.append(("*" if sink.is_default else "", str(sink.index), sink.name,
+                     _shape(sink.channels, sink.channel_map), "%d Hz" % sink.spec.rate,
+                     sink.state.lower(), sink.description))
+    _table(rows)
+    print()
+    if not streams:
+        print("No playback streams: nothing is playing through the audio server.")
+        return Exit.OK
+    print("Playback streams (--app takes an INDEX, or a regular expression on APPLICATION, BINARY or MEDIA)")
+    rows = [("INDEX", "APPLICATION", "BINARY", "LAYOUT", "RATE", "VOLUME", "SINK", "MEDIA")]
     for stream in streams:
-        layout = formats.layout_name(stream.channels) if stream.channels else "unknown"
-        print("%-5d %-24s %-20s %-12s -> %s" % (stream.index, stream.app_name, stream.media_name, layout, stream.sink_name))
+        if stream.muted:
+            volume = "muted"
+        elif stream.volume_percent is None:
+            volume = "-"
+        else:
+            volume = "%.0f%%" % stream.volume_percent
+        if stream.corked:
+            volume += ", paused"
+        rows.append((str(stream.index), stream.app_name or "-", stream.app_binary or "-",
+                     _shape(stream.channels, stream.channel_map), "%d Hz" % stream.spec.rate,
+                     volume, stream.sink_name, stream.media_name or "-"))
+    _table(rows)
     return Exit.OK
 
 
+_PULSE_UTILS = "pulseaudio-utils (Debian, Ubuntu, Fedora) or libpulse (Arch)"
+_PIPEWIRE_TOOLS = "pipewire-bin (Debian, Ubuntu), pipewire-utils (Fedora) or pipewire (Arch)"
+
+# name -> (package, what afd uses it for). The first three are required.
+_TOOLS = (
+    ("ffmpeg", "ffmpeg", "records, measures and encodes"),
+    ("ffprobe", "ffmpeg", "reads the format of audio files"),
+    ("pactl", _PULSE_UTILS, "talks to the audio server"),
+    ("parec", _PULSE_UTILS, "capture backend for layouts ffmpeg's pulse input cannot request"),
+    ("pw-record", _PIPEWIRE_TOOLS, "capture backend for layouts ffmpeg's pulse input cannot request"),
+    ("pw-dump", _PIPEWIRE_TOOLS, "reads whether PipeWire upmixes a stream"),
+    ("pw-cli", _PIPEWIRE_TOOLS, "switches PipeWire upmixing off for a captured stream"),
+    ("pw-metadata", _PIPEWIRE_TOOLS, "reads the rates PipeWire runs at"),
+    ("notify-send", "libnotify-bin (Debian, Ubuntu) or libnotify (Fedora, Arch)",
+     "desktop notifications for background captures"),
+)
+_REQUIRED_TOOLS = ("ffmpeg", "ffprobe", "pactl")
+_PIPEWIRE_ONLY_TOOLS = ("pw-record", "pw-dump", "pw-cli", "pw-metadata")
+
+
+def _server_name() -> Optional[str]:
+    """What the audio server calls itself, e.g. "PulseAudio (on PipeWire 1.2.7)"."""
+    try:
+        completed = subprocess.run(
+            [tool("pactl"), "info"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, universal_newlines=True, timeout=10,
+            env=dict(os.environ, LC_ALL="C"),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in completed.stdout.splitlines():
+        if line.startswith("Server Name:"):
+            return line.split(":", 1)[1].strip() or None
+    return None
+
+
 def _doctor(args: argparse.Namespace) -> int:
-    report: Dict[str, Any] = {"toolchain": None, "server": None, "missing": []}
+    report: Dict[str, Any] = {"toolchain": None, "server": None, "tools": {}, "missing": [], "optional": []}
+    missing: List[Dict[str, Any]] = report["missing"]
+
+    def require(name: str, package: str, error: Optional[str] = None) -> None:
+        entry = {"tool": name, "package": package}
+        if error:
+            entry["error"] = error
+        missing.append(entry)
+
+    packages = {name: package for name, package, _ in _TOOLS}
+    for name, _package, _purpose in _TOOLS:
+        report["tools"][name] = shutil.which(tool(name))
+
     try:
         from . import capture
 
         toolchain = capture.probe()
         report["toolchain"] = dataclasses.asdict(toolchain)
-        if not toolchain.has_pulse_input:
-            report["missing"].append({"tool": "ffmpeg pulse input", "package": "ffmpeg with PulseAudio support"})
+        report["tools"]["ffmpeg"] = toolchain.ffmpeg
+        if shutil.which(toolchain.ffprobe) is None:
+            require("ffprobe", packages["ffprobe"])
         if not toolchain.backends:
-            report["missing"].append({"tool": "capture backend", "package": "ffmpeg or pulseaudio-utils or pipewire-audio"})
+            require("a capture backend", "an ffmpeg built with the pulse input device, or parec: "
+                    + _PULSE_UTILS)
     except AfdError as exc:
-        report["missing"].append({"tool": "ffmpeg/ffprobe", "package": "ffmpeg", "error": str(exc)})
+        require("ffmpeg", packages["ffmpeg"], one_line(exc))
+
     try:
         from . import server
 
         sinks = server.list_sinks()
-        report["server"] = {"ok": True, "sinks": len(sinks)}
+        default = [sink.name for sink in sinks if sink.is_default]
+        report["server"] = {"ok": True, "name": _server_name(), "sinks": len(sinks),
+                            "default_sink": default[0] if default else None}
     except AfdError as exc:
-        report["server"] = {"ok": False, "error": str(exc)}
-        report["missing"].append({"tool": "pactl/audio server", "package": "libpulse (Arch), pulseaudio-utils (Debian/Fedora)", "error": str(exc)})
+        report["server"] = {"ok": False, "error": one_line(exc)}
+        if report["tools"]["pactl"] is None:
+            require("pactl", packages["pactl"], one_line(exc))
+        else:
+            require("a running audio server", "PipeWire with pipewire-pulse, or PulseAudio", one_line(exc))
+
+    server_info = report["server"]
+    on_pipewire = "PipeWire" in str(server_info.get("name") or "")
+    for name, package, purpose in _TOOLS:
+        if name in _REQUIRED_TOOLS or report["tools"][name] is not None:
+            continue
+        if name in _PIPEWIRE_ONLY_TOOLS and server_info.get("ok") and not on_pipewire:
+            continue
+        report["optional"].append({"tool": name, "package": package, "purpose": purpose})
+
     if args.json:
         print(json.dumps(report, sort_keys=True, separators=(",", ":")))
+        return Exit.MISSING_DEP if missing else Exit.OK
+
+    toolchain = report["toolchain"]
+    if toolchain:
+        print("ffmpeg:         %s (%s)" % (toolchain["ffmpeg"], toolchain["ffmpeg_version"]))
+        print("backends:       %s" % (", ".join(toolchain["backends"]) or "none"))
+    if server_info.get("ok"):
+        print("audio server:   %s; %d sink%s, default %s" % (
+            server_info["name"] or "reachable", server_info["sinks"],
+            "" if server_info["sinks"] == 1 else "s", server_info["default_sink"] or "none"))
     else:
-        toolchain = report["toolchain"]
-        if toolchain:
-            print("ffmpeg:         %s (%s)" % (toolchain["ffmpeg"], toolchain["ffmpeg_version"]))
-            print("ffprobe:        %s" % toolchain["ffprobe"])
-            print("pulse input:    %s" % ("yes" if toolchain["has_pulse_input"] else "no"))
-            print("backends:       %s" % (", ".join(toolchain["backends"]) or "none"))
-        server = report["server"]
-        print("audio server:   %s" % ("reachable (%d sinks)" % server["sinks"] if server and server.get("ok") else "unreachable"))
-        for missing in report["missing"]:
-            print("missing:        %s — install %s" % (missing["tool"], missing["package"]))
-        if not report["missing"]:
-            print("toolchain:      ready")
-    return Exit.MISSING_DEP if report["missing"] else Exit.OK
+        print("audio server:   not reachable: %s" % server_info["error"])
+    found = [name for name, _package, _purpose in _TOOLS
+             if name not in _REQUIRED_TOOLS and report["tools"][name] is not None]
+    print("optional tools: %s" % (", ".join(found) or "none"))
+    for entry in report["optional"]:
+        print("not installed:  %s (%s); package: %s" % (entry["tool"], entry["purpose"], entry["package"]))
+    for entry in missing:
+        print("MISSING:        %s; install %s" % (entry["tool"], entry["package"]))
+        if entry.get("error") and args.verbose:
+            print("                %s" % entry["error"])
+    print("afd is ready to capture." if not missing else "afd cannot capture until the above is installed.")
+    return Exit.MISSING_DEP if missing else Exit.OK
 
 
 def _execute_record_arguments(
     arguments: Sequence[str],
-    on_open: Optional[Callable[[Any], None]] = None,
+    on_open: Optional[Callable[[Path], None]] = None,
 ) -> Mapping[str, Any]:
     forwarded = list(arguments)
     if forwarded and forwarded[0] == "--":
