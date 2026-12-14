@@ -1,0 +1,595 @@
+"""Codec negotiation, sample-based encoding and decode verification.
+
+The tables here describe format limits. Runtime encoder and option discovery is
+still required because FFmpeg builds routinely omit encoders or rename options.
+"""
+from __future__ import annotations
+
+import functools
+import hashlib
+import math
+from pathlib import Path
+import subprocess
+import warnings
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from afd import contracts, formats
+from .scan import StreamInfo, probe
+
+
+@dataclass(frozen=True)
+class CodecSpec:
+    encoder: str
+    muxer: str
+    suffix: str
+    lossless: bool
+    depths: Tuple[int, ...]
+    max_channels: int
+    layouts: Optional[Tuple[str, ...]] = None
+    rates: Tuple[int, ...] = ()
+
+
+CODECS: Dict[str, CodecSpec] = {
+    "flac": CodecSpec("flac", "flac", ".flac", True, (16, 24, 32), 8),
+    "wav": CodecSpec("pcm_s16le", "wav", ".wav", True, (16, 24, 32), 64),
+    "wavpack": CodecSpec("wavpack", "wv", ".wv", True, (16, 24, 32), 64),
+    # The encoder, not MP4, is the limiting factor. In particular its 7.1
+    # variant is 7.1(wide), not the usual back-plus-side 7.1.
+    "alac": CodecSpec(
+        "alac", "ipod", ".m4a", True, (16, 24), 8,
+        ("mono", "stereo", "3.0", "4.0", "5.0", "5.1", "6.1(back)", "7.1(wide)"),
+    ),
+    "opus": CodecSpec("libopus", "opus", ".opus", False, (), 8, rates=(48000,)),
+    "aac": CodecSpec(
+        "aac", "ipod", ".m4a", False, (), 8,
+        ("mono", "stereo", "2.1", "3.0", "3.0(back)", "3.1", "4.0", "quad",
+         "4.1", "5.0", "5.1", "6.1(back)", "7.0", "7.1", "7.1(wide)"),
+        rates=(96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+               16000, 12000, 11025, 8000, 7350),
+    ),
+    "eac3": CodecSpec(
+        "eac3", "eac3", ".eac3", False, (), 6,
+        ("mono", "stereo", "3.0", "quad(side)", "quad", "4.0", "5.0(side)",
+         "5.0", "2.1", "3.1", "4.1", "5.1(side)", "5.1"),
+        (48000, 44100, 32000),
+    ),
+    "ac3": CodecSpec(
+        "ac3", "ac3", ".ac3", False, (), 6,
+        ("mono", "stereo", "3.0", "quad(side)", "quad", "4.0", "5.0(side)",
+         "5.0", "2.1", "3.1", "4.1", "5.1(side)", "5.1"),
+        (48000, 44100, 32000),
+    ),
+}
+
+
+@dataclass(frozen=True)
+class EncodeResult:
+    codec: str
+    encoder: str
+    container: str
+    layout: str
+    rate: int
+    bits: Optional[int]
+    samples: int
+    duration_s: float
+    source_samples: int
+    source_rate: int
+    warnings: Tuple[str, ...]
+
+
+def _run(command: Sequence[str]) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            list(command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, check=False,
+        )
+    except FileNotFoundError as exc:
+        raise contracts.MissingDependency("required executable not found: %s" % command[0]) from exc
+
+
+def _tail(data: bytes, limit: int = 32768) -> str:
+    return data[-limit:].decode("utf-8", "replace").strip()
+
+
+@functools.lru_cache(maxsize=8)
+def _ffmpeg_help(ffmpeg: str) -> str:
+    result = _run((ffmpeg, "-hide_banner", "-h", "full"))
+    if result.returncode:
+        raise contracts.MissingDependency("cannot query ffmpeg: %s" % _tail(result.stderr))
+    return result.stdout.decode("utf-8", "replace")
+
+
+@functools.lru_cache(maxsize=8)
+def _encoders(ffmpeg: str) -> Tuple[str, ...]:
+    result = _run((ffmpeg, "-hide_banner", "-encoders"))
+    if result.returncode:
+        raise contracts.MissingDependency("cannot query ffmpeg encoders: %s" % _tail(result.stderr))
+    found = []
+    for line in result.stdout.decode("utf-8", "replace").splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[0].startswith("A"):
+            found.append(fields[1])
+    return tuple(found)
+
+
+@functools.lru_cache(maxsize=8)
+def _muxers(ffmpeg: str) -> Tuple[str, ...]:
+    result = _run((ffmpeg, "-hide_banner", "-muxers"))
+    if result.returncode:
+        raise contracts.MissingDependency("cannot query ffmpeg muxers: %s" % _tail(result.stderr))
+    found = []
+    for line in result.stdout.decode("utf-8", "replace").splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[0].startswith("E"):
+            found.append(fields[1])
+    return tuple(found)
+
+
+@functools.lru_cache(maxsize=8)
+def ffmpeg_version(ffmpeg: str) -> str:
+    result = _run((ffmpeg, "-hide_banner", "-version"))
+    if result.returncode:
+        return "unknown"
+    line = result.stdout.decode("utf-8", "replace").splitlines()
+    return line[0] if line else "unknown"
+
+
+def layout_option(ffmpeg: str) -> str:
+    return "-ch_layout" if "-ch_layout" in _ffmpeg_help(ffmpeg) else "-channel_layout"
+
+
+def _encoder_for(ffmpeg: str, codec: str) -> str:
+    spec = CODECS[codec]
+    available = _encoders(ffmpeg)
+    if codec == "opus":
+        if "libopus" in available:
+            return "libopus"
+        if "opus" in available:
+            return "opus"
+        raise contracts.MissingDependency("ffmpeg has no Opus encoder (need libopus or opus)")
+    if spec.encoder not in available:
+        raise contracts.MissingDependency(
+            "ffmpeg encoder %r needed for %s is not installed" % (spec.encoder, codec)
+        )
+    return spec.encoder
+
+
+def default_suffix(codec: str) -> str:
+    try:
+        return CODECS[codec].suffix
+    except KeyError as exc:
+        raise contracts.UsageError(
+            "unknown codec %r; choose %s" % (codec, ", ".join(sorted(CODECS)))
+        ) from exc
+
+
+def _layout_supported(codec: str, encoder: str, layout: str, channels: int) -> bool:
+    spec = CODECS[codec]
+    if channels > spec.max_channels:
+        return False
+    if encoder == "opus" and channels > 2:
+        return False
+    if codec == "opus" and channels > 2:
+        # Opus mapping family 1 has exactly one defined position order for
+        # each count. Let libopus validate uncommon aliases rather than
+        # silently assigning a different surround map.
+        expected = formats.FFMPEG_DEFAULT_LAYOUT.get(channels)
+        if channels == 3:
+            expected = "3.0"
+        elif channels == 4:
+            expected = "quad"
+        elif channels == 5:
+            expected = "5.0"
+        elif channels == 7:
+            expected = "6.1"
+        if layout != expected:
+            return False
+    if spec.layouts is not None and layout not in spec.layouts:
+        return False
+    return True
+
+
+def _alternatives(ffmpeg: str, layout: str, channels: int, excluded: str) -> List[str]:
+    result = []
+    available = _encoders(ffmpeg)
+    for name, spec in CODECS.items():
+        if name == excluded or not spec.lossless:
+            continue
+        try:
+            encoder = _encoder_for(ffmpeg, name)
+        except contracts.MissingDependency:
+            continue
+        if encoder not in available:
+            continue
+        if _layout_supported(name, encoder, layout, channels):
+            result.append(name)
+    return result
+
+
+def _validate_layout(ffmpeg: str, codec: str, encoder: str, layout: str,
+                     channels: Tuple[str, ...]) -> None:
+    if _layout_supported(codec, encoder, layout, len(channels)):
+        return
+    alternatives = _alternatives(ffmpeg, layout, len(channels), codec)
+    suggestion = "; lossless codecs that can hold it: %s" % ", ".join(alternatives) if alternatives else ""
+    raise contracts.UsageError(
+        "codec %r cannot hold layout %r (%d channels) without remixing%s"
+        % (codec, layout, len(channels), suggestion)
+    )
+
+
+def _target_rate(codec: str, source_rate: int) -> int:
+    rates = CODECS[codec].rates
+    if not rates or source_rate in rates:
+        return source_rate
+    # Opus is always decoded at 48 kHz. For AAC/AC-3 pick the nearest
+    # supported rate, preferring the higher rate on a tie.
+    if codec == "opus":
+        return 48_000
+    return min(rates, key=lambda rate: (abs(rate - source_rate), -rate))
+
+
+def _depth(codec: str, info: StreamInfo, requested: Optional[int]) -> Optional[int]:
+    spec = CODECS[codec]
+    if not spec.lossless:
+        if requested is not None:
+            raise contracts.UsageError("bits applies only to lossless codecs, not %s" % codec)
+        return None
+    if requested is not None and requested not in (16, 24, 32):
+        raise contracts.UsageError("bits must be 16, 24 or 32")
+    if requested is not None and requested not in spec.depths:
+        raise contracts.UsageError(
+            "codec %r supports bit depths %s, not %d"
+            % (codec, ", ".join(str(v) for v in spec.depths), requested)
+        )
+    if requested is not None:
+        return requested
+    if codec in ("wav", "wavpack"):
+        return min(max(info.bits, 16), 32)
+    # Integer FLAC and ALAC store at most 24 useful bits from a float capture
+    # by default. A 32-bit integer representation must be explicitly requested.
+    return min(max(info.bits, 16), 24)
+
+
+def _sample_format(codec: str, info: StreamInfo, bits: Optional[int]) -> Optional[str]:
+    if bits is None:
+        return "flt"
+    if codec in ("wav", "wavpack") and info.is_float and bits == 32:
+        return "flt"
+    return "s16" if bits == 16 else "s32"
+
+
+def _pcm_encoder(codec: str, sample_format: str, bits: int) -> str:
+    if codec != "wav":
+        return CODECS[codec].encoder
+    if sample_format == "flt":
+        return "pcm_f32le"
+    return {16: "pcm_s16le", 24: "pcm_s24le", 32: "pcm_s32le"}[bits]
+
+
+def _encoder_sample_format(encoder: str, sample_format: str) -> str:
+    if encoder in ("wavpack", "alac", "aac", "ac3", "eac3", "opus"):
+        return sample_format + "p"
+    return sample_format
+
+
+def _filters(start: int, end: int, source: StreamInfo, target_layout: str,
+             fold_indices: Optional[Tuple[int, ...]], downmix: bool,
+             target_rate: int, sample_format: Optional[str], bits: Optional[int],
+             dither: bool) -> str:
+    chain = ["atrim=start_sample=%d:end_sample=%d" % (start, end), "asetpts=N/SR/TB"]
+    if fold_indices is not None:
+        mappings = ["c%d=c%d" % (new, old) for new, old in enumerate(fold_indices)]
+        chain.append("pan=%s|%s" % (target_layout, "|".join(mappings)))
+    resample = []
+    if downmix:
+        # ochl is understood by both old and new aresample; out_chlayout is not
+        # available in some older builds. dbl prevents an intermediate float32
+        # clipping stage before the standard downmix matrix.
+        resample.extend(("ochl=" + target_layout, "internal_sample_fmt=dblp"))
+    if target_rate != source.rate:
+        resample.append("osr=%d" % target_rate)
+    if sample_format is not None:
+        resample.append("osf=" + sample_format)
+    if dither and bits is not None:
+        resample.extend(("output_sample_bits=%d" % bits, "dither_method=triangular_hp"))
+    if resample:
+        chain.append("aresample=" + ":".join(resample))
+    return ",".join(chain)
+
+
+def _base_command(ffmpeg: str, path: Path) -> List[str]:
+    return [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(path),
+            "-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1"]
+
+
+def _decode_command(ffmpeg: str, path: Path, raw_format: str) -> List[str]:
+    codec = {"s16le": "pcm_s16le", "s24le": "pcm_s24le",
+             "s32le": "pcm_s32le", "f32le": "pcm_f32le"}[raw_format]
+    return _base_command(ffmpeg, path) + ["-acodec", codec, "-f", raw_format, "pipe:1"]
+
+
+def _reference_command(ffmpeg: str, path: Path, filter_chain: str,
+                       raw_format: str) -> List[str]:
+    codec = {"s16le": "pcm_s16le", "s24le": "pcm_s24le",
+             "s32le": "pcm_s32le", "f32le": "pcm_f32le"}[raw_format]
+    return _base_command(ffmpeg, path) + [
+        "-af", filter_chain, "-acodec", codec, "-flags:a", "+bitexact",
+        "-f", raw_format, "pipe:1",
+    ]
+
+
+def _popen(command: Sequence[str]) -> subprocess.Popen:
+    try:
+        return subprocess.Popen(
+            list(command), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except FileNotFoundError as exc:
+        raise contracts.MissingDependency("required executable not found: %s" % command[0]) from exc
+
+
+def _finish_process(process: subprocess.Popen, purpose: str) -> None:
+    stderr = process.stderr.read() if process.stderr is not None else b""
+    if process.stderr is not None:
+        process.stderr.close()
+    code = process.wait()
+    if code:
+        raise contracts.CaptureFailed("%s: %s" % (purpose, _tail(stderr)))
+
+
+def _verify_lossless(ffmpeg: str, master: Path, output: Path, filter_chain: str,
+                     raw_format: str, channels: int) -> int:
+    expected = _popen(_reference_command(ffmpeg, master, filter_chain, raw_format))
+    actual = _popen(_decode_command(ffmpeg, output, raw_format))
+    frame_bytes = {"s16le": 2, "s24le": 3, "s32le": 4, "f32le": 4}[raw_format] * channels
+    block_bytes = frame_bytes * 4096
+    frames = 0
+    try:
+        while True:
+            want = expected.stdout.read(block_bytes) if expected.stdout is not None else b""
+            got = actual.stdout.read(block_bytes) if actual.stdout is not None else b""
+            if want != got:
+                common = min(len(want), len(got))
+                offset = next((i for i in range(common) if want[i] != got[i]), common)
+                absolute = frames * frame_bytes + offset
+                sample = absolute // frame_bytes
+                channel = (absolute % frame_bytes) // (frame_bytes // channels)
+                raise contracts.CaptureFailed(
+                    "lossless verification failed at output sample %d, channel %d"
+                    % (sample, channel)
+                )
+            if not want:
+                break
+            if len(want) % frame_bytes:
+                raise contracts.CaptureFailed("lossless verification returned a partial PCM frame")
+            frames += len(want) // frame_bytes
+    finally:
+        for process in (expected, actual):
+            if process.stdout is not None:
+                process.stdout.close()
+        try:
+            _finish_process(expected, "cannot build lossless verification reference")
+        finally:
+            _finish_process(actual, "cannot decode encoded output for verification")
+    return frames
+
+
+def _count_decoded(ffmpeg: str, output: Path, channels: int) -> int:
+    process = _popen(_decode_command(ffmpeg, output, "f32le"))
+    frames = 0
+    remainder = b""
+    frame_bytes = channels * 4
+    try:
+        while True:
+            data = process.stdout.read(65536) if process.stdout is not None else b""
+            if not data:
+                break
+            data = remainder + data
+            whole = len(data) - len(data) % frame_bytes
+            frames += whole // frame_bytes
+            remainder = data[whole:]
+    finally:
+        if process.stdout is not None:
+            process.stdout.close()
+        _finish_process(process, "cannot decode encoded output for verification")
+    if remainder:
+        raise contracts.CaptureFailed("encoded output decode returned a partial PCM frame")
+    return frames
+
+
+def _measure_over_scale(ffmpeg: str, master: Path, filter_chain: str,
+                        channels: int) -> int:
+    """Count overs after fold/downmix but before integer quantization."""
+    command = _base_command(ffmpeg, master) + [
+        "-af", filter_chain, "-acodec", "pcm_f64le", "-f", "f64le", "pipe:1",
+    ]
+    process = _popen(command)
+    count = 0
+    frame_bytes = channels * 8
+    pending = b""
+    try:
+        import array
+        import sys
+        while True:
+            data = process.stdout.read(65536) if process.stdout is not None else b""
+            if not data:
+                break
+            data = pending + data
+            whole = len(data) - len(data) % 8
+            values = array.array("d")
+            values.frombytes(data[:whole])
+            if sys.byteorder != "little":
+                values.byteswap()
+            count += sum(1 for value in values if math.isfinite(value) and abs(value) > 1.0)
+            pending = data[whole:]
+    finally:
+        if process.stdout is not None:
+            process.stdout.close()
+        _finish_process(process, "cannot measure downmix clipping")
+    if pending or frame_bytes <= 0:
+        raise contracts.CaptureFailed("downmix measurement returned a partial PCM frame")
+    return count
+
+
+def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
+           target_channels: Tuple[str, ...], options: contracts.PostOptions,
+           fold_indices: Optional[Tuple[int, ...]], downmix: bool,
+           source_over_scale: int) -> EncodeResult:
+    codec = options.codec.lower()
+    spec = CODECS.get(codec)
+    if spec is None:
+        raise contracts.UsageError(
+            "unknown codec %r; choose %s" % (codec, ", ".join(sorted(CODECS)))
+        )
+    ffmpeg = contracts.tool("ffmpeg")
+    encoder = CODECS[codec].encoder if codec == "wav" else _encoder_for(ffmpeg, codec)
+    target_layout = formats.layout_name(target_channels)
+    _validate_layout(ffmpeg, codec, encoder, target_layout, target_channels)
+    if spec.muxer not in _muxers(ffmpeg):
+        raise contracts.MissingDependency(
+            "ffmpeg muxer %r needed for %s is not installed" % (spec.muxer, codec)
+        )
+    bits = _depth(codec, info, options.bits)
+    sample_format = _sample_format(codec, info, bits)
+    rate = _target_rate(codec, info.rate)
+    if codec == "wav":
+        encoder = _pcm_encoder(codec, sample_format or "s32", bits or 16)
+        if encoder not in _encoders(ffmpeg):
+            raise contracts.MissingDependency(
+                "ffmpeg encoder %r needed for %d-bit WAV is not installed" % (encoder, bits or 16)
+            )
+    dither = bool(spec.lossless and bits is not None and bits < info.bits and sample_format != "flt")
+    filter_chain = _filters(
+        start, end, info, target_layout, fold_indices, downmix, rate,
+        sample_format, bits, dither,
+    )
+    messages = []
+    if rate != info.rate:
+        messages.append(
+            "%s supports only fixed sample rates; resampled %d Hz to %d Hz"
+            % (codec, info.rate, rate)
+        )
+    if dither:
+        messages.append("reduced %d-bit source to %d-bit integer with triangular high-pass dither"
+                        % (info.bits, bits))
+    if source_over_scale and sample_format != "flt":
+        messages.append(
+            "%d source samples exceed full scale and will be clipped by integer encoding"
+            % source_over_scale
+        )
+    if downmix:
+        # Measure the float-domain matrix separately: an integer output can no
+        # longer reveal that clipping happened during the downmix itself.
+        prequant = _filters(start, end, info, target_layout, fold_indices, True,
+                            info.rate, "dblp", None, False)
+        overs = _measure_over_scale(ffmpeg, master, prequant, len(target_channels))
+        if overs:
+            messages.append("downmix exceeds full scale at %d samples; clipping may occur" % overs)
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    command = _base_command(ffmpeg, master) + ["-af", filter_chain, "-c:a", encoder]
+    if codec == "opus" and encoder == "libopus" and len(target_channels) > 2:
+        # Without an explicit family, libopus 5.0/6.1 uses a different input
+        # order and moves FC/surrounds to the wrong decoded positions.
+        command += ["-mapping_family", "1"]
+    if encoder == "opus" or (codec == "flac" and bits == 32):
+        # Native Opus and FLAC 32 are experimental in the respective encoders.
+        command += ["-strict", "-2"]
+    if options.bitrate and not spec.lossless:
+        command += ["-b:a", options.bitrate]
+    elif options.bitrate:
+        raise contracts.UsageError("bitrate applies only to lossy codecs")
+    command += ["-ar", str(rate), layout_option(ffmpeg), target_layout]
+    if sample_format is not None:
+        command += ["-sample_fmt", _encoder_sample_format(encoder, sample_format)]
+    if bits is not None and sample_format != "flt":
+        command += ["-bits_per_raw_sample", str(bits)]
+    if codec == "wav":
+        command += ["-rf64", "auto"]
+    # Bit-exact mode fixes swresample's dither seed, so the independent decode
+    # reference can require byte equality instead of hiding dither behind a
+    # tolerance. It does not disable dither or change the sample rate.
+    command += ["-flags:a", "+bitexact"]
+    command += ["-f", spec.muxer, "-y", str(output)]
+    result = _run(command)
+    if result.returncode:
+        try:
+            output.unlink()
+        except FileNotFoundError:
+            pass
+        message = _tail(result.stderr)
+        if "channel layout" in message.lower() or "channel count" in message.lower():
+            alternatives = _alternatives(ffmpeg, target_layout, len(target_channels), codec)
+            suffix = "; lossless codecs that can hold it: %s" % ", ".join(alternatives) if alternatives else ""
+            raise contracts.UsageError("codec %r rejected layout %r%s: %s" % (
+                codec, target_layout, suffix, message))
+        raise contracts.CaptureFailed("ffmpeg could not encode %s: %s" % (output, message))
+
+    actual = probe(output)
+    if spec.lossless and actual.bits != bits:
+        raise contracts.UsageError(
+            "ffmpeg encoder %r stored %d bits instead of the requested %d; "
+            "this build cannot preserve that depth (use wav or wavpack)"
+            % (encoder, actual.bits, bits or -1)
+        )
+    actual_channels = actual.channels
+    if codec in ("ac3", "eac3") and any(name in ("BL", "BR") for name in target_channels):
+        # AC-3 stores one surround pair without the WAV back/side distinction;
+        # FFmpeg's decoder labels it side even when the input mask said back.
+        actual_channels = tuple(
+            {"SL": "BL", "SR": "BR"}.get(name, name) for name in actual_channels
+        )
+    if actual_channels != target_channels:
+        raise contracts.CaptureFailed(
+            "encoded layout verification failed: wanted %s, decoded %s"
+            % (target_layout, actual.layout)
+        )
+    if actual.rate != rate:
+        raise contracts.CaptureFailed(
+            "encoded rate verification failed: wanted %d, decoded %d" % (rate, actual.rate)
+        )
+    if spec.lossless:
+        raw_format = ("f32le" if sample_format == "flt" else
+                      {16: "s16le", 24: "s24le", 32: "s32le"}[bits or 32])
+        samples = _verify_lossless(ffmpeg, master, output, filter_chain, raw_format,
+                                   len(target_channels))
+        expected = end - start
+        if rate != info.rate:
+            expected = int(round(expected * rate / float(info.rate)))
+        if samples != expected:
+            raise contracts.CaptureFailed(
+                "lossless duration verification failed: wanted %d samples, decoded %d"
+                % (expected, samples)
+            )
+    else:
+        samples = _count_decoded(ffmpeg, output, len(target_channels))
+        expected = end - start
+        if rate != info.rate:
+            expected = int(round(expected * rate / float(info.rate)))
+        # Raw AC-3/E-AC-3 have no edit list and must pad their final frame;
+        # Opus/AAC can additionally carry encoder delay. A whole 100 ms or
+        # four 1024-sample frames catches truncation without rejecting padding.
+        if abs(samples - expected) > max(4096, rate // 10):
+            raise contracts.CaptureFailed(
+                "lossy duration verification failed: expected about %d samples, decoded %d"
+                % (expected, samples)
+            )
+    for message in messages:
+        warnings.warn("%s: %s" % (output, message), RuntimeWarning)
+    return EncodeResult(
+        codec, encoder, spec.muxer, actual.layout, actual.rate, bits, samples,
+        samples / float(actual.rate), end - start, info.rate, tuple(messages),
+    )
+
+
+def file_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while True:
+            block = stream.read(1024 * 1024)
+            if not block:
+                break
+            digest.update(block)
+    return digest.hexdigest()
