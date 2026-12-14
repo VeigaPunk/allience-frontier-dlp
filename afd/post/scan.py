@@ -816,7 +816,12 @@ def _measure_loudness(
             )
             maps += ["-map", "[l%d]" % index]
         _, stderr = _run(args + [";".join(parts)] + maps + ["-f", "null", "-"])
-        results.extend(_parse_loudness(stderr, len(batch), info.path))
+        parsed = _parse_loudness(stderr, len(batch), info.path)
+        if parsed is None:
+            # Summaries that do not say which meter wrote them cannot be told
+            # apart, so each range gets a process of its own.
+            parsed = [_measure_loudness(info, [item])[0] for item in batch]
+        results.extend(parsed)
     return results
 
 
@@ -996,23 +1001,34 @@ def _python_sums(
 _LOUDNESS_SUMMARY = re.compile(r"(?:\[Parsed_ebur128_(\d+)[^\]\n]*\][ \t]*)?Summary:")
 
 
-def _parse_loudness(stderr: bytes, count: int, path: Path) -> List[Loudness]:
-    """One `Loudness` per ebur128 instance, in the order the graph names them."""
+def _parse_loudness(stderr: bytes, count: int, path: Path) -> Optional[List[Loudness]]:
+    """One `Loudness` per ebur128 instance, in the order the graph names them.
+
+    ffmpeg prints the summaries when it tears a graph down, in no promised
+    order, and older versions also print an empty one for a graph they build
+    only to probe it. The filter index in each log prefix puts the summaries
+    back in graph order, and the last one a meter prints is the real one.
+    None when several meters cannot be told apart that way.
+    """
     text = stderr.decode("utf-8", "replace")
     marks = list(_LOUDNESS_SUMMARY.finditer(text))
-    if len(marks) != count:
+    if not marks:
         raise CaptureFailed(
-            "ffmpeg reported %d EBU R128 summaries for %s, expected %d: %s"
-            % (len(marks), path, count, _stderr_text(stderr) or "no diagnostic output")
+            "ffmpeg did not report EBU R128 loudness for %s: %s"
+            % (path, _stderr_text(stderr) or "no diagnostic output")
         )
-    summaries = []
+    latest = {}  # type: Dict[Optional[str], str]
     for position, mark in enumerate(marks):
-        stop = marks[position + 1].start() if position + 1 < count else len(text)
-        summaries.append((mark.group(1), position, text[mark.end():stop]))
-    if all(tag is not None for tag, _, _ in summaries):
+        stop = marks[position + 1].start() if position + 1 < len(marks) else len(text)
+        latest[mark.group(1)] = text[mark.end():stop]
+    if count == 1:
+        summaries = [text[marks[-1].end():]]
+    elif None in latest or len(latest) != count:
+        return None
+    else:
         # Filters are numbered in graph order, which is range order.
-        summaries.sort(key=lambda item: (int(item[0]), item[1]))
-    return [_loudness(summary, stderr, path) for _, _, summary in summaries]
+        summaries = [latest[tag] for tag in sorted(latest, key=int)]
+    return [_loudness(summary, stderr, path) for summary in summaries]
 
 
 def _loudness(text: str, stderr: bytes, path: Path) -> Loudness:
@@ -1187,7 +1203,6 @@ def _run(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            bufsize=0,
         )
     except FileNotFoundError as exc:
         raise MissingDependency("%s is not installed or not on PATH" % args[0]) from exc

@@ -15,7 +15,7 @@ is `contracts.MANIFEST_SCHEMA`.
 | `source` | any JSON value | `context["source"]`, passed through unchanged; `{}` when absent. |
 | `capture` | any JSON value | `context["capture"]`, passed through unchanged; `{}` when absent. |
 | `trim` | object | Sample-exact program and encoded ranges in the master. |
-| `analysis` | object | Signal measurements of this output's **unpadded program range**, before fold or downmix. |
+| `analysis` | object | Signal measurements of this output's **unpadded program range**, in the master's layout, before select, fold or downmix. |
 | `output` | object | Encoded file identity, decoded format, size, digest and warnings. |
 
 ### `trim`
@@ -95,7 +95,25 @@ correlated material as duplicates.
 | `sha256` | string | Lowercase hexadecimal SHA-256 of the encoded audio file. |
 | `source_samples` | integer | Pre-encode frames in the padded trim range, before any lossy-codec rate conversion. |
 | `source_rate` | integer | Master sample rate in Hz. |
-| `warnings` | array of strings | Rate conversion, dither, over-full-scale input and downmix clipping reports. The same warnings are emitted through Python's `warnings` module. |
+| `select` | object or `null` | The channel selection that was asked for and what became of it; `null` when `PostOptions.select` was not set. See below. |
+| `warnings` | array of strings | Rate conversion, dither, over-full-scale input, downmix clipping and a selection that was not applied. The same warnings are emitted through Python's `warnings` module. |
+
+`select` records a request to keep only one layout's channels of a wider master, for example
+the 5.1(side) program inside a 7.1 capture:
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `requested` | string | The layout passed as `PostOptions.select`. Its channels must all exist in the master; otherwise `process()` refuses with a usage error and writes nothing. |
+| `applied` | boolean | `true` when the output holds exactly the requested channels, in the master's order, unmixed. `false` when the output kept the master's full layout instead. |
+| `blocked_by` | array of strings | Channels outside the selection that are `active` in `analysis` (peak at or above `threshold_db` in the program range). Any such channel makes `applied` false; the array is empty otherwise. |
+
+Selection is extraction, never a mix: no sample of a kept channel changes and no dropped channel
+leaks into another. It never discards signal either. A channel below the threshold everywhere in
+the program (silence, dither-level noise) is dropped; one active channel outside the selection
+keeps every channel of the master, and `warnings` names it. With `split`, each output decides
+from its own program range, so one section with a stray rear effect stays wide while the others
+are narrowed. `select` cannot be combined with `fold` or `downmix`; selecting the master's own
+layout changes nothing and is recorded as applied.
 
 Lossless outputs are decoded and compared frame-for-frame with an independently generated PCM
 reference at the stated output depth. The check also verifies channel positions, layout, rate
@@ -106,10 +124,15 @@ padding; their `samples` and `duration` describe the decoded file, not the sourc
 ## Codec and container capabilities
 
 The implementation combines these format limits with runtime discovery of encoders, muxers and
-`-ch_layout` versus `-channel_layout`. A missing encoder raises `MissingDependency`. An
-unsupported layout is never silently downmixed: the error names lossless alternatives that can
-hold it. The table was checked against the host's FFmpeg n9.0.2; runtime discovery remains
-necessary on other builds.
+the channel-layout API. FFmpeg 5.1 and later is told the output layout with `-ch_layout`. Older
+versions are not given `-channel_layout`: there it also fixes the channel count, which makes
+FFmpeg remix to its default layout for that count (quad becomes 4.0, 7.1(wide) becomes 7.1)
+under the requested label, so the encoder takes the layout the filter chain ends in instead. A
+missing encoder raises `MissingDependency`. An unsupported layout is never silently downmixed:
+the error names lossless alternatives that can hold it. The table was checked against FFmpeg
+n9.0.2, and the test suite also passes with 4.2.2, 4.4.1 and 6.0.1; runtime discovery remains
+necessary on other builds. FFmpeg 5.1.1 reads the channel mask of a multichannel WAV as
+unknown, so with it a master is taken to have FFmpeg's default layout for its channel count.
 
 | Requested codec | Encoder / container / suffix | Channels and layouts | Precision and rate behavior | Ordering / size notes |
 | --- | --- | --- | --- | --- |
@@ -126,6 +149,7 @@ For lossless integer codecs, explicitly increasing `bits` zero-extends the sourc
 invent precision. Reducing integer precision or converting float to a narrower integer depth
 uses high-pass triangular dither and is reported. WAV and WavPack preserve float32 by default,
 including legal floating-point values above 1.0. Integer formats clip such values; the manifest
-reports their count before encoding. Fold selects channels with `pan` without mixing. Downmix is
+reports their count before encoding. Select and fold extract channels with `pan` without mixing;
+select keeps a layout the caller names, fold keeps whichever channels are active. Downmix is
 never implicit and uses FFmpeg's standard `aresample` matrix; a separate float-domain pass checks
 for over-full-scale results before quantization.

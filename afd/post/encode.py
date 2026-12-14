@@ -137,8 +137,9 @@ def ffmpeg_version(ffmpeg: str) -> str:
     return line[0] if line else "unknown"
 
 
-def layout_option(ffmpeg: str) -> str:
-    return "-ch_layout" if "-ch_layout" in _ffmpeg_help(ffmpeg) else "-channel_layout"
+def _has_layout_api(ffmpeg: str) -> bool:
+    """Whether this ffmpeg has the channel-layout API of 5.1 (`-ch_layout`, `ochl`)."""
+    return "-ch_layout" in _ffmpeg_help(ffmpeg)
 
 
 def _encoder_for(ffmpeg: str, codec: str) -> str:
@@ -279,17 +280,20 @@ def _encoder_sample_format(encoder: str, sample_format: str) -> str:
 def _filters(start: int, end: int, source: StreamInfo, target_layout: str,
              fold_indices: Optional[Tuple[int, ...]], downmix: bool,
              target_rate: int, sample_format: Optional[str], bits: Optional[int],
-             dither: bool) -> str:
+             dither: bool, layout_api: bool) -> str:
     chain = ["atrim=start_sample=%d:end_sample=%d" % (start, end), "asetpts=N/SR/TB"]
     if fold_indices is not None:
         mappings = ["c%d=c%d" % (new, old) for new, old in enumerate(fold_indices)]
         chain.append("pan=%s|%s" % (target_layout, "|".join(mappings)))
     resample = []
     if downmix:
-        # ochl is understood by both old and new aresample; out_chlayout is not
-        # available in some older builds. dbl prevents an intermediate float32
-        # clipping stage before the standard downmix matrix.
-        resample.extend(("ochl=" + target_layout, "internal_sample_fmt=dblp"))
+        # The output layout option was renamed with the layout API. dbl
+        # prevents an intermediate float32 clipping stage before the standard
+        # downmix matrix.
+        resample.extend((
+            ("ochl=" if layout_api else "ocl=") + target_layout,
+            "internal_sample_fmt=dblp",
+        ))
     if target_rate != source.rate:
         resample.append("osr=%d" % target_rate)
     if sample_format is not None:
@@ -468,9 +472,10 @@ def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
                 "ffmpeg encoder %r needed for %d-bit WAV is not installed" % (encoder, bits or 16)
             )
     dither = bool(spec.lossless and bits is not None and bits < info.bits and sample_format != "flt")
+    layout_api = _has_layout_api(ffmpeg)
     filter_chain = _filters(
         start, end, info, target_layout, fold_indices, downmix, rate,
-        sample_format, bits, dither,
+        sample_format, bits, dither, layout_api,
     )
     messages = list(notes)
     if rate != info.rate:
@@ -490,7 +495,7 @@ def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
         # Measure the float-domain matrix separately: an integer output can no
         # longer reveal that clipping happened during the downmix itself.
         prequant = _filters(start, end, info, target_layout, fold_indices, True,
-                            info.rate, "dblp", None, False)
+                            info.rate, "dblp", None, False, layout_api)
         overs = _measure_over_scale(ffmpeg, master, prequant, len(target_channels))
         if overs:
             messages.append("downmix exceeds full scale at %d samples; clipping may occur" % overs)
@@ -508,7 +513,13 @@ def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
         command += ["-b:a", options.bitrate]
     elif options.bitrate:
         raise contracts.UsageError("bitrate applies only to lossy codecs")
-    command += ["-ar", str(rate), layout_option(ffmpeg), target_layout]
+    command += ["-ar", str(rate)]
+    if layout_api:
+        command += ["-ch_layout", target_layout]
+    # Before that API, `-channel_layout` also sets the channel count, and the
+    # count makes ffmpeg remix to its default layout for it (quad to 4.0)
+    # while the file is still labelled as asked. The filter chain already
+    # ends in the target layout, which the encoder then takes as it is.
     if sample_format is not None:
         command += ["-sample_fmt", _encoder_sample_format(encoder, sample_format)]
     if bits is not None and sample_format != "flt":
