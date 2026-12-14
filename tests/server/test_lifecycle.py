@@ -18,7 +18,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -41,6 +41,9 @@ STEREO = ("front-left", "front-right")
 SURROUND_5_1 = STEREO + ("front-center", "lfe", "rear-left", "rear-right")
 SURROUND_7_1 = SURROUND_5_1 + ("side-left", "side-right")
 UPMIX_PSD = {"channelmix.upmix-method": "psd"}
+# How long to wait for something that has to happen. It never decides an outcome: a passing
+# test does not get near it on any machine, only a broken one waits this long before failing.
+PATIENCE_S = 180.0
 
 
 def safe_close(tap) -> None:
@@ -65,6 +68,7 @@ class ServerLifecycleCase(unittest.TestCase):
             "AFD_PW_CLI": str(MOCK_DIR / "pw-cli"),
             "AFD_PW_METADATA": str(MOCK_DIR / "pw-metadata"),
             "AFD_MOCK_STATE": str(self.state_path),
+            "AFD_MOCK_SUBSCRIBE_MARKER": str(self.tmp / "subscriptions"),
             "AFD_RUNTIME_DIR": str(self.runtime),
             "AFD_SINK_NAME": CAPTURE_SINK,
         }
@@ -74,6 +78,7 @@ class ServerLifecycleCase(unittest.TestCase):
         self.write_base_state()
         self.addCleanup(self._kill_leftover_children)
         self._children = []
+        self._subscribed_before: Dict[int, int] = {}
 
     # --- fixture -------------------------------------------------------------------------
 
@@ -106,7 +111,7 @@ class ServerLifecycleCase(unittest.TestCase):
     def pactl(self, *args: str) -> subprocess.CompletedProcess:
         completed = subprocess.run(
             [str(PACTL), *args], env=dict(os.environ), stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, timeout=20)
+            stderr=subprocess.PIPE, text=True, timeout=PATIENCE_S)
         self.assertEqual(completed.returncode, 0,
                          "pactl %r failed: %s" % (args, completed.stderr))
         return completed
@@ -116,16 +121,41 @@ class ServerLifecycleCase(unittest.TestCase):
         with ms.state_transaction(self.state_path) as state:
             mutator(state)
 
-    def add_stream(self, index: int, sink: str, **fields: Any) -> None:
+    def add_stream(self, index: int, sink: Optional[str], **fields: Any) -> None:
         self.update_state(lambda state: ms.add_stream(
             state, ms.make_stream(index, sink, **fields)))
 
-    def wait_until(self, description: str, predicate, timeout: float = 10.0) -> None:
-        deadline = time.monotonic() + timeout
+    def wait_until(self, description: str, predicate) -> None:
+        deadline = time.monotonic() + PATIENCE_S
         while not predicate():
             if time.monotonic() > deadline:
                 self.fail("timed out waiting for " + description)
             time.sleep(0.02)
+
+    def subscribers(self) -> List[int]:
+        """Pids of the event subscriptions started so far, oldest first."""
+        try:
+            text = (self.tmp / "subscriptions").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return []
+        return [int(line) for line in text.split()]
+
+    def wait_subscribed(self, earlier: int) -> int:
+        """Wait until a subscription newer than the first `earlier` ones is listening.
+
+        From then on every change a test makes reaches the tap as an event; before, a change
+        could fall between the tap's first look at the server and its subscription.
+        """
+        def listening() -> bool:
+            pids = self.subscribers()
+            return len(pids) > earlier and os.path.exists("/proc/%d" % pids[-1])
+
+        self.wait_until("the tap's event subscription", listening)
+        return self.subscribers()[-1]
+
+    def listings(self) -> int:
+        """How often the playback streams have been listed so far."""
+        return int(ms.read_state(self.state_path).get("sink_input_listings", 0))
 
     def wait_for_stream(self, tap, index: int) -> None:
         self.wait_until("the tap to report stream %d" % index,
@@ -139,8 +169,10 @@ class ServerLifecycleCase(unittest.TestCase):
         return journal["streams"].get(str(index))
 
     def open_tap(self, request: TapRequest):
+        earlier = len(self.subscribers())
         tap = server.open_tap(request)
         self.addCleanup(safe_close, tap)
+        self.wait_subscribed(earlier)
         return tap
 
     def assert_restored(self, before: Dict[str, Any], after: Dict[str, Any]) -> None:
@@ -174,29 +206,32 @@ class ServerLifecycleCase(unittest.TestCase):
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True)
         self._children.append(process)
+        self._subscribed_before[process.pid] = len(self.subscribers())
         return process
 
     def wait_child_ready(self, process: subprocess.Popen) -> Dict[str, Any]:
-        ready, _, _ = select.select([process.stdout], [], [], 20.0)
+        """The child's tap is open and its event subscription is listening."""
+        ready, _, _ = select.select([process.stdout], [], [], PATIENCE_S)
         if not ready:
             process.kill()
-            _, stderr = process.communicate(timeout=10)
+            _, stderr = process.communicate(timeout=PATIENCE_S)
             self.fail("child tap did not become ready; stderr:\n%s" % stderr)
         line = process.stdout.readline()
         if not line:
             process.kill()
-            _, stderr = process.communicate(timeout=10)
+            _, stderr = process.communicate(timeout=PATIENCE_S)
             self.fail("child exited before opening the tap; stderr:\n%s" % stderr)
         try:
             payload = json.loads(line)
         except ValueError:
             self.fail("child printed unexpected readiness line: %r" % line)
+        self.wait_subscribed(self._subscribed_before[process.pid])
         return payload
 
     def kill_child(self, process: subprocess.Popen) -> None:
         if process.poll() is None:
             process.kill()
-        process.wait(timeout=10)
+        process.wait(timeout=PATIENCE_S)
 
     def _kill_leftover_children(self) -> None:
         for process in self._children:
@@ -407,6 +442,8 @@ class ServerLifecycleCase(unittest.TestCase):
     #
     # A stream is listed a moment before it is connected to a sink. "headphones" is not the
     # default sink, so a stream that is restored to "the default" is visibly misplaced.
+    # The mock links a stream after a set number of listings, not after a delay, so the tap
+    # meets it unlinked exactly as often on a slow machine as on a fast one.
 
     def assert_captured_from_and_returned_to(self, tap, index: int, sink: str) -> None:
         self.assertEqual(self.journaled_origin(index), {"origin": sink})
@@ -417,8 +454,9 @@ class ServerLifecycleCase(unittest.TestCase):
         self.assertEqual(self.snapshot()["streams"][index]["sink"], sink)
 
     def test_stream_matched_before_it_is_linked_returns_to_its_own_sink(self) -> None:
+        # Unlinked for this test's own listing and for the one the tap matches it in.
         self.add_stream(30, None, app_name="Late Player", links_to="headphones",
-                        links_after_s=0.4)
+                        links_after_listings=2)
         self.assertEqual([stream.sink_name for stream in server.list_streams()
                           if stream.index == 30], [""])
         tap = self.open_tap(TapRequest(
@@ -430,15 +468,17 @@ class ServerLifecycleCase(unittest.TestCase):
 
         def open_tap() -> None:
             opened["tap"] = self.open_tap(TapRequest(
-                mode="isolate", selectors=("late",), sink="speakers", wait_s=20.0,
+                mode="isolate", selectors=("late",), sink="speakers", wait_s=PATIENCE_S,
                 follow=False))
 
+        earlier = len(self.subscribers())
         thread = threading.Thread(target=open_tap)
         thread.start()
-        time.sleep(0.5)    # the tap is waiting for its first stream
+        # The tap found nothing and subscribed: it is waiting for its first stream.
+        self.wait_subscribed(earlier)
         self.add_stream(30, None, app_name="Late Player", links_to="headphones",
-                        links_after_s=0.4)
-        thread.join(30.0)
+                        links_after_listings=1)
+        thread.join(PATIENCE_S)
         self.assertIn("tap", opened)
         self.assert_captured_from_and_returned_to(opened["tap"], 30, "headphones")
 
@@ -446,15 +486,17 @@ class ServerLifecycleCase(unittest.TestCase):
         tap = self.open_tap(TapRequest(
             mode="isolate", selectors=("alpha", "late"), sink="speakers", follow=True))
         self.add_stream(30, None, app_name="Late Player", links_to="headphones",
-                        links_after_s=0.4)
+                        links_after_listings=1)
         self.wait_for_stream(tap, 30)
         self.assert_captured_from_and_returned_to(tap, 30, "headphones")
 
     def test_system_tap_sorts_out_streams_that_are_not_linked_yet(self) -> None:
         # One asked for a sink of its own; the other for none and so follows the default,
-        # which the tap is about to take over.
-        self.add_stream(30, None, app_name="Pinned", links_to="headphones", links_after_s=0.4)
-        self.add_stream(31, None, app_name="Floating", links_after_s=0.4)
+        # which the tap is about to take over. Both are still unlinked when the tap, having
+        # taken the default, lists the streams to move.
+        self.add_stream(30, None, app_name="Pinned", links_to="headphones",
+                        links_after_listings=1)
+        self.add_stream(31, None, app_name="Floating", links_after_listings=1)
         tap = self.open_tap(TapRequest(mode="system", sink="speakers"))
         self.assertIsNone(self.journaled_origin(31))
         self.wait_for_stream(tap, 31)
@@ -465,7 +507,8 @@ class ServerLifecycleCase(unittest.TestCase):
     def test_stream_that_is_never_linked_is_restored_by_what_it_asked_for(self) -> None:
         self.add_stream(30, None, app_name="Pinned", links_to="headphones")
         self.add_stream(31, None, app_name="Floating")
-        with mock.patch.object(server_core, "_LINK_TIMEOUT_S", 0.3):
+        # No waiting at all: these streams never link, so there is nothing to outrun.
+        with mock.patch.object(server_core, "_LINK_TIMEOUT_S", 0.0):
             tap = self.open_tap(TapRequest(
                 mode="isolate", selectors=("pinned", "floating"), sink="speakers",
                 follow=False))
@@ -485,8 +528,8 @@ class ServerLifecycleCase(unittest.TestCase):
         self.assertIn("default output", report.warnings[1])
         self.assertEqual(server.state(), "inactive")
 
-    def test_followed_stream_that_is_never_linked_is_taken_after_a_bounded_wait(self) -> None:
-        with mock.patch.object(server_core, "_LINK_TIMEOUT_S", 0.3):
+    def test_followed_stream_that_is_never_linked_is_taken_with_a_guessed_origin(self) -> None:
+        with mock.patch.object(server_core, "_LINK_TIMEOUT_S", 0.0):
             tap = self.open_tap(TapRequest(
                 mode="isolate", selectors=("alpha", "pinned"), sink="speakers", follow=True))
             self.add_stream(30, None, app_name="Pinned", links_to="headphones")
@@ -515,7 +558,7 @@ class ServerLifecycleCase(unittest.TestCase):
                                  sink="speakers", listen=True, follow=True)
         self.wait_child_ready(child)
         self.add_stream(30, None, app_name="Late Player", links_to="headphones",
-                        links_after_s=0.4)
+                        links_after_listings=1)
         self.wait_until("the child to follow the late stream",
                         lambda: self.snapshot()["streams"][30]["sink"] == CAPTURE_SINK)
         self.kill_child(child)
@@ -593,10 +636,15 @@ class ServerLifecycleCase(unittest.TestCase):
                          [(30, formats.LAYOUTS["5.1"])])
 
     def test_close_reports_a_stream_whose_event_never_arrived(self) -> None:
+        listed = self.listings()
         with mock.patch.dict(os.environ, {"AFD_MOCK_SUBSCRIBE_SILENT": "1"}):
             tap = self.open_tap(TapRequest(mode="exec", sink="speakers", listen=False))
-        time.sleep(0.6)   # past the one scan that follows the subscription's start
+        # The watcher looks twice when it starts; with no event it never looks again.
+        self.wait_until("the watcher's two opening scans",
+                        lambda: self.listings() >= listed + 2)
         self.add_stream(31, CAPTURE_SINK, channel_map=STEREO, app_name="Delta")
+        self.assertEqual(self.listings(), listed + 2)
+        self.assertEqual(tap.streams(), ())
         tap.close()
         self.assertEqual([(stream.index, stream.channels) for stream in tap.streams()],
                          [(31, ("FL", "FR"))])
@@ -614,17 +662,16 @@ class ServerLifecycleCase(unittest.TestCase):
         wrapper = self.tmp / "pactl-wrapper"
         wrapper.write_text('#!/bin/sh\n"%s" "$@"\n' % PACTL, encoding="utf-8")
         wrapper.chmod(0o755)
-        marker = self.tmp / "subscribe.pid"
-        with mock.patch.dict(os.environ, {"AFD_PACTL": str(wrapper),
-                                          "AFD_MOCK_SUBSCRIBE_MARKER": str(marker)}):
+        with mock.patch.dict(os.environ, {"AFD_PACTL": str(wrapper)}):
             tap = self.open_tap(TapRequest(mode="exec", sink="speakers", listen=False))
-            self.wait_until("the subscription to start", marker.exists)
-            started = time.monotonic()
-            tap.close()
-        self.assertLess(time.monotonic() - started, 8.0)
+            subscriber = self.subscribers()[-1]
+            # A close() that hangs must fail this test, not stall the whole run.
+            closing = threading.Thread(target=tap.close, daemon=True)
+            closing.start()
+            closing.join(PATIENCE_S)
+            self.assertFalse(closing.is_alive(), "close() did not return")
         self.assertNotIn(CAPTURE_SINK, self.snapshot()["sinks"])
         # The real subscriber behind the wrapper is gone too, not left holding the pipe.
-        subscriber = int(marker.read_text(encoding="utf-8"))
         self.wait_until("the subscriber to exit",
                         lambda: not os.path.exists("/proc/%d" % subscriber))
 
@@ -869,16 +916,13 @@ class ServerLifecycleCase(unittest.TestCase):
 
     def test_sigkill_leaves_stale_journal_and_repair_restores_without_handle(self) -> None:
         before = self.snapshot()
-        marker = self.tmp / "subscribe.pid"
-        with mock.patch.dict(os.environ, {"AFD_MOCK_SUBSCRIBE_MARKER": str(marker)}):
-            child = self.spawn_child(mode="isolate", selectors=["alpha"], sink="speakers",
-                                     listen=True, follow=False)
+        child = self.spawn_child(mode="isolate", selectors=["alpha"], sink="speakers",
+                                 listen=True, follow=False)
         ready = self.wait_child_ready(child)
         self.assertEqual(ready["mode"], "isolate")
         self.assertEqual(ready["sink_name"], CAPTURE_SINK)
         self.assertEqual(server.state(), "active")
-        self.wait_until("the child's event subscription", marker.exists)
-        subscriber = int(marker.read_text(encoding="utf-8"))
+        subscriber = self.subscribers()[-1]
         with self.assertRaises(Busy):
             server.open_tap(TapRequest(mode="isolate", selectors=("beta",), sink="speakers",
                                        follow=False))

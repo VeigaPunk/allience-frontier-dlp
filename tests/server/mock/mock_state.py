@@ -43,6 +43,17 @@ _DEFAULT_CHANNEL_MAPS = {
 }
 
 
+def slow_server() -> None:
+    """Answer as slowly as $AFD_MOCK_DELAY_S says (seconds per command; default: at once).
+
+    Running the hermetic suite against a slow server shows whether any test passes only
+    because the code under test is quicker than one of its own timers.
+    """
+    delay = float(os.environ.get("AFD_MOCK_DELAY_S") or 0.0)
+    if delay > 0.0:
+        time.sleep(delay)
+
+
 def default_channel_map(channels: int) -> Tuple[str, ...]:
     """Pulse positions for a channel count, deterministic and independent of the host."""
     try:
@@ -118,12 +129,14 @@ def make_stream(index: int, sink: Optional[str], format: str = DEFAULT_FORMAT,
                 properties: Optional[Dict[str, str]] = None,
                 channelmix: Optional[Dict[str, Any]] = None,
                 links_to: Optional[str] = None,
-                links_after_s: Optional[float] = None) -> Dict[str, Any]:
+                links_after_listings: Optional[int] = None) -> Dict[str, Any]:
     """A playback stream.
 
-    `sink=None` is a stream the server has not linked yet. It gets linked `links_after_s`
-    seconds from now (never, when None) to the sink `links_to` it asked for, or to whatever
-    is the default sink at that moment when it asked for none.
+    `sink=None` is a stream the server has not linked yet. `pactl list sink-inputs` shows it
+    without a sink `links_after_listings` times (for ever, when None); the listing after
+    those shows it linked to the sink `links_to` it asked for, or to whatever is the default
+    sink at that moment when it asked for none. Counting listings instead of time keeps the
+    order of events the same on a fast and on a slow machine.
     """
     positions = tuple(channel_map) if channel_map is not None else default_channel_map(2)
     props = {
@@ -154,8 +167,7 @@ def make_stream(index: int, sink: Optional[str], format: str = DEFAULT_FORMAT,
         "index": int(index),
         "sink": sink,
         "links_to": links_to,
-        "links_at": None if sink is not None or links_after_s is None
-        else time.time() + links_after_s,
+        "unlinked_listings": None if sink is not None else links_after_listings,
         "driver": "PipeWire",
         "sample_spec": sample_spec(format, rate, len(positions)),
         "channel_map": list(positions),
@@ -199,15 +211,6 @@ def read_state(path: Union[str, os.PathLike]) -> Dict[str, Any]:
         state = json.load(handle)
     if not isinstance(state, dict) or "sinks" not in state:
         raise ValueError("malformed mock pactl state: %r" % (path,))
-    # The session manager links a new stream a moment after it appears; every reader sees
-    # the state as of now.
-    for stream in state.get("sink_inputs", []):
-        due = stream.get("links_at")
-        if stream.get("sink") is None and due is not None and time.time() >= due:
-            target = stream.get("links_to") or default_sink_name(state)
-            if sink_named(state, target) is not None:
-                stream["sink"] = target
-                stream["links_at"] = None
     return state
 
 
@@ -312,6 +315,22 @@ def find_module(state: Dict[str, Any], index: int) -> Optional[Dict[str, Any]]:
         if int(module["index"]) == int(index):
             return module
     return None
+
+
+def count_listing(state: Dict[str, Any]) -> None:
+    """One `pactl list sink-inputs`: count it, and let the session manager link what is due."""
+    state["sink_input_listings"] = int(state.get("sink_input_listings", 0)) + 1
+    for stream in state.get("sink_inputs", []):
+        remaining = stream.get("unlinked_listings")
+        if stream.get("sink") is not None or remaining is None:
+            continue
+        if remaining > 0:
+            stream["unlinked_listings"] = remaining - 1
+            continue
+        target = stream.get("links_to") or default_sink_name(state)
+        if sink_named(state, target) is not None:
+            stream["sink"] = target
+            stream["unlinked_listings"] = None
 
 
 def sink_name_of(state: Dict[str, Any], stream: Dict[str, Any]) -> str:

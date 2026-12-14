@@ -23,6 +23,8 @@ if str(MOCK_DIR) not in sys.path:
 import mock_state as ms  # noqa: E402
 
 PACTL = str(MOCK_DIR / "pactl")
+# How long to wait for something that has to happen; it never decides an outcome.
+PATIENCE_S = 180.0
 
 
 class MockPactlTest(unittest.TestCase):
@@ -49,7 +51,7 @@ class MockPactlTest(unittest.TestCase):
     def pactl(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
         completed = subprocess.run(
             [PACTL, *args], env=dict(os.environ), stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, timeout=20)
+            stderr=subprocess.PIPE, text=True, timeout=PATIENCE_S)
         if check:
             self.assertEqual(completed.returncode, 0,
                              "pactl %r failed: %s" % (args, completed.stderr))
@@ -152,19 +154,38 @@ class MockPactlTest(unittest.TestCase):
             [PACTL, "subscribe"], env=environment, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True)
         self.addCleanup(self._stop, process)
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + PATIENCE_S
         while not marker.exists():
             self.assertLess(time.monotonic(), deadline, "subscribe did not start")
             self.assertIsNone(process.poll(), "subscribe exited early")
             time.sleep(0.01)
         self.pactl("set-default-sink", "headphones")
-        server_line = self._readline(process, 10)
+        server_line = self._readline(process, PATIENCE_S)
         self.assertIn("Event 'change' on server #0", server_line)
         self.pactl("move-sink-input", "20", "headphones")
-        stream_line = self._readline(process, 10)
+        stream_line = self._readline(process, PATIENCE_S)
         self.assertIn("Event 'change' on sink-input #20", stream_line)
         process.terminate()
-        self.assertEqual(process.wait(timeout=10), 0)
+        self.assertEqual(process.wait(timeout=PATIENCE_S), 0)
+
+    def test_unlinked_stream_is_linked_by_listings_not_by_time(self) -> None:
+        def add(state):
+            ms.add_stream(state, ms.make_stream(30, None, links_to="headphones",
+                                                links_after_listings=2))
+            ms.add_stream(state, ms.make_stream(31, None, links_after_listings=0))
+            ms.add_stream(state, ms.make_stream(32, None))
+
+        ms.update_state(self.state_path, add)
+        headphones = 11
+        seen = []
+        for _ in range(4):
+            streams = {item["index"]: item["sink"]
+                       for item in self.pactl_json("-f", "json", "list", "sink-inputs")}
+            seen.append((streams[30], streams[31], streams[32]))
+        unlinked = 4294967295
+        self.assertEqual(seen, [(unlinked, 10, unlinked), (unlinked, 10, unlinked),
+                                (headphones, 10, unlinked), (headphones, 10, unlinked)])
+        self.assertIn("\tSink: %d" % unlinked, self.pactl("list", "sink-inputs").stdout)
 
     @staticmethod
     def _readline(process: subprocess.Popen, timeout: float) -> str:
@@ -180,7 +201,7 @@ class MockPactlTest(unittest.TestCase):
     def _stop(process: subprocess.Popen) -> None:
         if process.poll() is None:
             process.kill()
-            process.wait(timeout=10)
+            process.wait(timeout=PATIENCE_S)
         for pipe in (process.stdout, process.stderr):
             if pipe is not None:
                 pipe.close()

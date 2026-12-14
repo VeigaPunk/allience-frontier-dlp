@@ -490,12 +490,16 @@ def cmd_get_default_sink(fmt: str, rest: List[str]) -> int:
 
 
 def cmd_list(fmt: str, rest: List[str]) -> int:
-    state = load_state()
     short = len(rest) > 1 and rest[1] == "short"
     kind_index = 2 if short else 1
     if len(rest) <= kind_index:
         raise PactlError("Invalid argument")
     kind = rest[kind_index]
+    state = load_state()
+    if kind == "sink-inputs":
+        # A listing is an event of its own here: streams get linked by listings, not by time.
+        with ms.state_transaction(state_path()) as state:
+            ms.count_listing(state)
     if kind == "sinks":
         sinks = state.get("sinks", [])
         if fmt == "json":
@@ -607,7 +611,7 @@ def cmd_move_sink_input(fmt: str, rest: List[str]) -> int:
             stream["lost_a_move"] = True
         else:
             stream["sink"] = sink["name"]
-            stream["links_at"] = None
+            stream["unlinked_listings"] = None
     return 0
 
 
@@ -666,13 +670,6 @@ def _emit_events(previous: Dict[str, Any], current: Dict[str, Any]) -> None:
 
 
 def cmd_subscribe(fmt: str, rest: List[str]) -> int:
-    state = load_state()
-    previous = _event_snapshot(state)
-    marker = os.environ.get("AFD_MOCK_SUBSCRIBE_MARKER")
-    if marker:
-        with open(marker, "w", encoding="utf-8") as handle:
-            handle.write(str(os.getpid()))
-            handle.flush()
     stop = {"signal": None}
 
     def _stop(signum, frame) -> None:
@@ -680,6 +677,14 @@ def cmd_subscribe(fmt: str, rest: List[str]) -> int:
 
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
+    state = load_state()
+    previous = _event_snapshot(state)
+    # One line per subscription, written once it reports every change from here on: a test
+    # that waits for the line knows its next change cannot fall before the subscription.
+    marker = os.environ.get("AFD_MOCK_SUBSCRIBE_MARKER")
+    if marker:
+        with open(marker, "a", encoding="utf-8") as handle:
+            handle.write("%d\n" % os.getpid())
     path = state_path()
     # A subscription that reports nothing models events still on their way.
     silent = bool(os.environ.get("AFD_MOCK_SUBSCRIBE_SILENT"))
@@ -751,6 +756,7 @@ def main(argv: Sequence[str]) -> int:
         command = _COMMANDS.get(rest[0])
         if command is None:
             raise PactlError("Invalid argument")
+        ms.slow_server()
         return command(fmt, rest)
     except StateUnavailable as exc:
         print("Connection failure: %s" % exc, file=sys.stderr)
