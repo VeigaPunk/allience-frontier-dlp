@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stands in for an ffmpeg that dies while decoding a real audio file.
+echo "mock ffmpeg: decoder failed" >&2
+exit 1

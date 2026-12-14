@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 import afd.post.scan as scan_module
-from afd.contracts import CaptureFailed, MissingDependency, UsageError
+from afd.contracts import MissingDependency, UsageError
 from afd.post.scan import probe, scan
 from tests.scratch import scratch_root
 
@@ -363,12 +363,9 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(empty.analysis.trailing_silence_s, 0.0)
         self.assertIsNone(empty.analysis.loudness.integrated_lufs)
 
-    def test_unreadable_media_raises_capture_failed(self):
-        with self.assertRaises(CaptureFailed):
-            probe(self.root / "does-not-exist.wav")
-
     def test_absent_tool_raises_missing_dependency(self):
+        path = self.render("tool.wav", ["0.5"], 8000, "0.1")
         absent = str(self.root / "no-such-ffprobe")
         with mock.patch.dict(os.environ, {"AFD_FFPROBE": absent}):
             with self.assertRaises(MissingDependency):
-                probe(self.root / "does-not-exist.wav")
+                probe(path)

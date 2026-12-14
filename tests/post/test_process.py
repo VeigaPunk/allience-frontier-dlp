@@ -417,6 +417,55 @@ class PostProcessTests(unittest.TestCase):
         self.assertTrue(any(str(output.path) in str(item.message)
                             for item in runtime))
 
+    def test_only_a_requested_depth_reduction_is_a_warning(self):
+        """A float capture into default FLAC is every ordinary run; it must be
+        silent. Asking for fewer bits than the capture has is a loss to report."""
+        master = self.master(
+            "float", "if(gte(t\\,0.4)*lt(t\\,1.0)\\,%s\\,0)" % TONE,
+            duration=1.5, sample_format="f32",
+        )
+        cases = (
+            # (options, bits, warned, noted)
+            (contracts.PostOptions(), 24, False, True),
+            (contracts.PostOptions(bits=24), 24, True, False),
+            (contracts.PostOptions(bits=16), 16, True, False),
+            (contracts.PostOptions(codec="wav"), 32, False, False),
+            (contracts.PostOptions(codec="wavpack", bits=16), 16, True, False),
+        )
+        for number, (options, bits, warned, noted) in enumerate(cases):
+            with self.subTest(codec=options.codec, bits=options.bits):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    [output] = self.run_process(master, "depth-%d" % number, options)
+                self.assertEqual(output.bits, bits)
+                encoded = self.manifest(output)["output"]
+                raised = [str(item.message) for item in caught
+                          if issubclass(item.category, RuntimeWarning)]
+                if warned:
+                    self.assertEqual(len(encoded["warnings"]), 1, encoded)
+                    self.assertIn("%d-bit" % bits, encoded["warnings"][0])
+                    self.assertIn("dither", encoded["warnings"][0])
+                    self.assertEqual(len(raised), 1, raised)
+                    self.assertIn(encoded["warnings"][0], raised[0])
+                else:
+                    self.assertEqual(encoded["warnings"], [])
+                    self.assertEqual(raised, [])
+                if noted:
+                    self.assertEqual(len(encoded["notes"]), 1, encoded)
+                    self.assertIn("%d-bit" % bits, encoded["notes"][0])
+                    self.assertIn("default", encoded["notes"][0])
+                else:
+                    self.assertEqual(encoded["notes"], [])
+
+        integer = self.master(
+            "integer", "if(gte(t\\,0.4)*lt(t\\,1.0)\\,%s\\,0)" % TONE, duration=1.5)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            [output] = self.run_process(integer, "same-depth", contracts.PostOptions())
+        encoded = self.manifest(output)["output"]
+        self.assertEqual((output.bits, encoded["warnings"], encoded["notes"]), (16, [], []))
+        self.assertEqual(caught, [])
+
     def test_manifest_preserves_context_and_has_finite_stable_fields(self):
         master = self.master(
             "manifest",
@@ -482,7 +531,7 @@ class PostProcessTests(unittest.TestCase):
         self.assertTrue({
             "path", "codec", "container", "encoder", "layout", "rate", "bits",
             "duration", "samples", "bytes", "sha256", "source_samples",
-            "source_rate", "warnings",
+            "source_rate", "warnings", "notes",
         }.issubset(encoded))
         self.assertEqual(encoded["path"], str(output.path))
         self.assertEqual(encoded["codec"], "flac")

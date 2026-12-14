@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 from afd import contracts, formats
-from .encode import default_suffix, encode, ffmpeg_version, file_digest
+from .encode import default_suffix, encode, ffmpeg_version, file_digest, widen_range
 from .scan import Scan, StreamInfo, probe, scan, survey
 
 
@@ -104,6 +104,7 @@ def _manifest(output_path: Path, result: Any, selected: Scan,
             "source_rate": result.source_rate,
             "select": selection,
             "warnings": list(result.warnings),
+            "notes": list(result.notes),
         },
     }
 
@@ -241,24 +242,29 @@ def process(master: Path, out: Path, options: contracts.PostOptions,
             output_path = out.with_name("%s-%02d%s" % (out.stem, index, suffix))
         else:
             output_path = out
+        channel_plan = _channel_plan(options, info, wanted, active)
+        cut_start = max(0, program_start - padding)
+        cut_end = min(found.frames, program_end + padding)
+        remark = None
+        if options.trim:
+            cut_start, cut_end, remark = widen_range(
+                options.codec, len(channel_plan[0]), cut_start, cut_end, found.frames,
+            )
         plans.append((
-            output_path,
-            max(0, program_start - padding),
-            min(found.frames, program_end + padding),
-            over_full_scale,
-            _channel_plan(options, info, wanted, active),
+            output_path, cut_start, cut_end, over_full_scale, channel_plan,
+            (remark,) if remark else (),
         ))
 
     results = []
     with ThreadPoolExecutor(max_workers=1) as pool:
         measuring = pool.submit(found.measure, program_ranges)
         try:
-            for output_path, cut_start, cut_end, over_full_scale, plan in plans:
-                target_channels, positions, notes, _ = plan
+            for output_path, cut_start, cut_end, over_full_scale, plan, noted in plans:
+                target_channels, positions, reported, _ = plan
                 results.append(encode(
                     master, output_path, info, cut_start, cut_end,
                     target_channels, options, positions, bool(options.downmix),
-                    over_full_scale, notes,
+                    over_full_scale, reported, noted,
                 ))
             measured = measuring.result()
         except BaseException:
@@ -273,7 +279,7 @@ def process(master: Path, out: Path, options: contracts.PostOptions,
     outputs = []
     for (program_start, program_end), plan, result, selected in zip(
             program_ranges, plans, results, measured):
-        output_path, cut_start, cut_end, _, (_, _, _, selection) = plan
+        output_path, cut_start, cut_end, _, (_, _, _, selection), _ = plan
         manifest_path = Path(str(output_path) + ".json") if options.manifest else None
         if manifest_path is not None:
             value = _manifest(

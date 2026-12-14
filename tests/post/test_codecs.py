@@ -412,18 +412,17 @@ class CodecIntegrationTests(unittest.TestCase):
             warnings.simplefilter("always")
             result = process(
                 self.f32_norm, output,
-                contracts.PostOptions(trim=False, codec="flac", manifest=False),
+                contracts.PostOptions(trim=False, codec="flac"),
                 {},
             )
-        messages = [
-            str(item.message) for item in caught
-            if issubclass(item.category, RuntimeWarning)
-        ]
-        self.assertTrue(
-            any("reduced 32-bit source to 24-bit integer" in message
-                and "dither" in message for message in messages),
-            "FLAC did not report 24-bit dither reduction: %r" % (messages,),
-        )
+        # The default depth is a choice, not a deviation: recorded, not warned.
+        self.assertEqual([str(item.message) for item in caught], [])
+        with Path(result[0].manifest_path).open("r", encoding="utf-8") as stream:
+            encoded = json.load(stream)["output"]
+        self.assertEqual(encoded["warnings"], [])
+        self.assertEqual(len(encoded["notes"]), 1, encoded["notes"])
+        self.assertIn("32-bit float source stored as 24-bit integer", encoded["notes"][0])
+        self.assertIn("dither", encoded["notes"][0])
         produced = result[0]
         self.assertEqual(produced.bits, 24)
         self.assertEqual(produced.layout, "7.1")

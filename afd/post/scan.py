@@ -40,6 +40,7 @@ from ..contracts import (
     ChannelStats,
     Loudness,
     MissingDependency,
+    TargetNotFound,
     UsageError,
     tool,
 )
@@ -123,9 +124,19 @@ class Scan:
     over_full_scale: int
 
 
-def probe(path: Path) -> StreamInfo:
-    """Read the first audio stream's declared properties. Never decodes audio."""
+def probe(path: Path, demuxer: Optional[str] = None) -> StreamInfo:
+    """Read the first audio stream's declared properties. Never decodes audio.
+
+    `demuxer` names the container instead of letting ffprobe detect it.
+    `TargetNotFound` when there is nothing to work on: no such file, or a file
+    in which ffprobe finds no audio stream it can describe. `CaptureFailed` is
+    left for an audio stream that turns out to be broken.
+    """
     path = Path(path)
+    if not path.exists():
+        raise TargetNotFound("no such file: %s" % (path,))
+    if not path.is_file():
+        raise TargetNotFound("not a file: %s" % (path,))
     args = [
         tool("ffprobe"),
         "-v", "error",
@@ -135,9 +146,19 @@ def probe(path: Path) -> StreamInfo:
         "stream=sample_rate,channels,channel_layout,sample_fmt,"
         "bits_per_raw_sample,duration_ts,time_base,duration",
         "-of", "json",
-        "-i", str(path),
     ]
-    stdout, stderr = _run(args, stdout_limit=_PROBE_OUTPUT_LIMIT)
+    if demuxer is not None:
+        args += ["-f", demuxer]
+    args += ["-i", str(path)]
+    try:
+        stdout, stderr = _run(args, stdout_limit=_PROBE_OUTPUT_LIMIT)
+    except CaptureFailed as exc:
+        # ffprobe refuses what it cannot open as media at all: text, an
+        # unknown format, an unreadable file.
+        raise TargetNotFound(
+            "%s has no audio stream: ffprobe cannot read it as media (%s)"
+            % (path, _last_line(str(exc)))
+        ) from exc
     try:
         document = json.loads(stdout.decode("utf-8", "replace"))
     except ValueError as exc:
@@ -147,24 +168,19 @@ def probe(path: Path) -> StreamInfo:
 
     streams = document.get("streams") if isinstance(document, dict) else None
     if not streams:
-        detail = _stderr_text(stderr)
-        if not detail:
-            detail = "the file has no audio stream"
-        raise CaptureFailed("no audio stream in %s: %s" % (path, detail))
+        raise TargetNotFound("%s has no audio stream" % (path,))
     stream = streams[0]
     if not isinstance(stream, dict):
         raise CaptureFailed("ffprobe returned malformed stream metadata for %s" % (path,))
 
     rate = _positive_int(stream.get("sample_rate"))
     count = _positive_int(stream.get("channels"))
-    if rate is None:
-        raise CaptureFailed("ffprobe reported no usable sample rate for %s" % (path,))
-    if count is None:
-        raise CaptureFailed("ffprobe reported no usable channel count for %s" % (path,))
-
     sample_fmt = stream.get("sample_fmt")
-    if not isinstance(sample_fmt, str) or not sample_fmt:
-        raise CaptureFailed("ffprobe reported no sample format for %s" % (path,))
+    if rate is None or count is None or not isinstance(sample_fmt, str) or not sample_fmt:
+        # An audio stream ffmpeg has no decoder for is listed without these.
+        raise TargetNotFound(
+            "%s has no audio stream that ffmpeg can decode" % (path,)
+        )
 
     channels, layout = _stream_layout(stream.get("channel_layout"), count, path)
     bits, is_float = _stream_bits(sample_fmt, stream.get("bits_per_raw_sample"), path)
@@ -1266,6 +1282,11 @@ def _read_stderr_tail(stream, result: List[bytes]) -> None:
         except OSError:
             pass
         result.append(bytes(tail))
+
+
+def _last_line(text: str) -> str:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return lines[-1] if lines else "no diagnostic output"
 
 
 def _stderr_text(stderr: bytes) -> str:
