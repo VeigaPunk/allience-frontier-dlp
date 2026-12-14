@@ -235,6 +235,17 @@ class TeardownTests(RecordCase):
         self.assertIsNone(self.tools.record_argv())
         self.assertFalse(self.tools.master().exists())
 
+    def test_a_master_that_cannot_be_created_is_a_capture_failure(self):
+        blocker = self.tools.root / "not-a-directory"
+        blocker.write_text("", encoding="utf-8")
+        for backend in ("ffmpeg-pulse", "parec"):
+            with self.subTest(backend=backend):
+                with self.assertRaises(CaptureFailed) as caught:
+                    self.record(self.request(backend=backend, master=blocker / "master.caf"))
+                self.assertIn("cannot write the master", str(caught.exception))
+                self.assertIsNone(self.tools.record_argv())
+                self.assertIsNone(self.tools.json("parec.pid"))
+
     def test_a_recorder_that_cannot_be_started_reaps_the_producer(self):
         real = _recorder.subprocess.Popen
         children = []

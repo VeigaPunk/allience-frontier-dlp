@@ -338,6 +338,7 @@ class _Capture:
         self.launched_at = time.time()
         self.warnings: List[str] = []
         self.killed = False
+        self.master_created = False
 
     # -- lifecycle ----------------------------------------------------------------------------
 
@@ -358,12 +359,11 @@ class _Capture:
                 if process is not None and process.stderr is not None:
                     process.stderr.close()
             self.output.close()
-            if not finished:
+            if self.master_created and not finished:
                 self._abandon_master()
 
     def _start(self) -> None:
         master = self.request.master_path
-        master.parent.mkdir(parents=True, exist_ok=True)
         environment = dict(os.environ)
         environment.update(self.plan.environment)
         options = dict(
@@ -379,6 +379,16 @@ class _Capture:
         )
         descriptors: List[int] = []
         try:
+            try:
+                master.parent.mkdir(parents=True, exist_ok=True)
+                master_fd = os.open(
+                    str(master), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND, 0o644
+                )
+                descriptors.append(master_fd)
+                self.master_created = True
+                os.write(master_fd, self.header)
+            except OSError as exc:
+                raise CaptureFailed("cannot write the master %s: %s" % (master, exc)) from exc
             recorder_input = subprocess.DEVNULL
             if self.plan.producer is not None:
                 read_end, write_end = os.pipe()
@@ -393,11 +403,6 @@ class _Capture:
                     self.plan.producer, stdin=subprocess.DEVNULL, stdout=write_end, **options
                 )
                 recorder_input = read_end
-            master_fd = os.open(
-                str(master), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_APPEND, 0o644
-            )
-            descriptors.append(master_fd)
-            os.write(master_fd, self.header)
             self.recorder = self._spawn(
                 self.plan.recorder, stdin=recorder_input, stdout=master_fd, **options
             )
@@ -412,9 +417,9 @@ class _Capture:
         try:
             return subprocess.Popen(tuple(argv), **options)
         except FileNotFoundError as exc:
-            raise MissingDependency("cannot start %s: %s" % (argv[0], exc))
+            raise MissingDependency("cannot start %s: %s" % (argv[0], exc)) from exc
         except OSError as exc:
-            raise CaptureFailed("cannot start %s: %s" % (argv[0], exc))
+            raise CaptureFailed("cannot start %s: %s" % (argv[0], exc)) from exc
 
     def _watch(self, stop: threading.Event, on_progress) -> str:
         request = self.request

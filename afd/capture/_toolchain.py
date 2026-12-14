@@ -37,7 +37,7 @@ def _run(argv: Sequence[str]) -> subprocess.CompletedProcess:
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        raise MissingDependency("cannot run %s: %s" % (argv[0], exc))
+        raise MissingDependency("cannot run %s: %s" % (argv[0], exc)) from exc
 
 
 def _output(argv: Sequence[str]) -> str:

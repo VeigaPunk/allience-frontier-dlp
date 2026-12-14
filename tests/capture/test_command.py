@@ -62,11 +62,16 @@ class RecorderArgvTests(unittest.TestCase):
                 self.assertEqual(option(argv, "-channels"), "6")
                 self.assertEqual(option(argv, "-wallclock"), "0")
 
-    def test_pulse_input_starts_without_stream_analysis(self):
-        argv = plan("ffmpeg-pulse").recorder
-        self.assertEqual(option(argv, "-probesize"), "32")
-        self.assertEqual(option(argv, "-analyzeduration"), "0")
-        self.assertLess(argv.index("-analyzeduration"), argv.index("-i"))
+    def test_inputs_start_without_stream_analysis(self):
+        # Analysis holds the first seconds of a live input back: 2.5 s on the pulse device,
+        # and on FFmpeg 4 and 5 everything a pipe delivers until it has seen enough.
+        for backend in ALL_BACKENDS:
+            with self.subTest(backend=backend):
+                argv = plan(backend).recorder
+                head = argv[:argv.index("-i")]
+                self.assertEqual(option(head, "-probesize"), "32")
+                self.assertEqual(option(head, "-analyzeduration"), "0")
+                self.assertEqual(option(head, "-guess_layout_max"), "0")
 
     def test_pulse_fragment_is_fifty_milliseconds_of_whole_frames(self):
         cases = (

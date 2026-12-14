@@ -73,12 +73,14 @@ def _duration(duration_s: Optional[float]) -> Tuple[str, ...]:
     return () if duration_s is None else ("-t", "%.9f" % duration_s)
 
 
+# Stream analysis tells ffmpeg nothing about PCM whose format it was given, yet it holds the
+# first seconds of a live input back before anything is written or metered.
+_NO_ANALYSIS = ("-probesize", "32", "-analyzeduration", "0", "-guess_layout_max", "0")
+
+
 def _pulse_input(source: str, spec: SampleSpec, duration_s: Optional[float]) -> Tuple[str, ...]:
     frame_bytes = spec.channels * sample_bytes(spec.format)
-    return (
-        # Stream analysis would otherwise hold the first 2.5 s back before anything is written.
-        "-probesize", "32", "-analyzeduration", "0",
-        "-guess_layout_max", "0",
+    return _NO_ANALYSIS + (
         # Without a forced codec the device captures signed 16-bit.
         "-c:a", SAMPLE_FORMATS[spec.format].codec,
         "-f", "pulse",
@@ -94,8 +96,7 @@ def _pulse_input(source: str, spec: SampleSpec, duration_s: Optional[float]) -> 
 
 def _raw_input(spec: SampleSpec, duration_s: Optional[float]) -> Tuple[str, ...]:
     codec = SAMPLE_FORMATS[spec.format].codec
-    return (
-        "-guess_layout_max", "0",
+    return _NO_ANALYSIS + (
         "-f", codec[len("pcm_"):],
         "-ar", str(spec.rate),
         "-ac", str(spec.channels),
@@ -117,6 +118,7 @@ def _parec(executable: str, source: str, spec: SampleSpec, channels: Sequence[st
         # Channels are matched by name and never mixed: a position the source lacks stays
         # silent instead of receiving a blend of the others.
         "--no-remix",
+        # PulseAudio puts a remembered volume on a stream that names none.
         "--volume=65536",
         "--latency-msec=20",
         "--raw",
