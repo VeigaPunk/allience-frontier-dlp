@@ -50,9 +50,14 @@ def state() -> str            # "active" | "inactive" | "stale"
   and unload only modules whose name **and** arguments are afd's. `repair()` needs no handle: it
   works from the journal and from the modules still loaded, so it cleans up after a crash.
 - The capture sink is named `capture_sink_name()`.
-- No server-side mixing of the captured program: the capture sink has the same channel map and
-  rate as the stream it receives. A stereo program is never widened into synthetic centre, LFE
-  or rear channels, a 5.1 or 7.1 program is never folded down.
+- No server-side mixing of the captured program. In `isolate` mode the capture sink has the
+  channel map and rate of the stream it receives. In `system` and `exec` mode, where the program
+  is not known when the sink is created, the sink is 7.1 with channel mixing off, so every
+  channel of a program up to 7.1 lands unmixed on its own position and the rest stay silent;
+  `Tap.streams()` then tells the caller which channels the program really has. A stereo program
+  is never widened into synthetic centre, LFE or rear channels, a 5.1 or 7.1 program is never
+  folded down. Where a server cannot guarantee that (PulseAudio remixes by itself), the tap
+  says so in `Tap.warnings`.
 
 ### `afd.capture` — recording
 
@@ -83,7 +88,13 @@ def process(master: Path, out: Path, options: PostOptions,
 - `process` reads any file ffmpeg can read. `out` is the output path; a missing suffix is filled
   in from the codec. With `split`, files are numbered `<stem>-01<suffix>`, `-02`, …
 - Trimming is sample-accurate and never removes program samples. The sample rate is never
-  changed. Bit depth is reduced only on request or when the codec cannot hold it.
+  changed for lossless codecs, or when a lossy codec supports the source rate; Opus writes
+  48 kHz, and AAC, AC-3 and E-AC-3 use the nearest rate they support. Every such conversion is
+  recorded in the manifest and reported as a warning. Bit depth is reduced only on request or
+  when the codec cannot hold it.
+- `select` keeps exactly the named layout's channels, which must be a subset of the master's,
+  and mixes nothing. A channel it would drop that carries signal is kept instead: the output
+  then has the master's full layout and a warning says why.
 - `context` carries the `source` and `capture` sections of the manifest; `process` adds `trim`,
   `analysis` and `output` and writes `<output>.json` (schema in docs/MANIFEST.md).
 
@@ -106,7 +117,9 @@ TARGET   --sink NAME   monitor that sink (default: the default sink)
 ```
 
 The order of work for a capture is fixed: `open_tap` → `record` → `Tap.close()` → `process`.
-Routing is restored before post-processing starts and on every exit path.
+Routing is restored before post-processing starts and on every exit path. When the streams the
+tap captured use fewer channels than the master holds, the CLI passes the widest of their
+layouts as `PostOptions.select`, unless the user chose `--layout`, `--fold` or `--downmix`.
 
 Exit codes are `contracts.Exit`. Configuration is `${XDG_CONFIG_HOME:-~/.config}/afd/config`,
 plain `KEY=VALUE` read as data, overridden by `AFD_*` environment variables.
