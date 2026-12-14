@@ -5,11 +5,13 @@ still required because FFmpeg builds routinely omit encoders or rename options.
 """
 from __future__ import annotations
 
+import array
 import functools
 import hashlib
 import math
 from pathlib import Path
 import subprocess
+import sys
 import warnings
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -410,10 +412,8 @@ def _measure_over_scale(ffmpeg: str, master: Path, filter_chain: str,
     frame_bytes = channels * 8
     pending = b""
     try:
-        import array
-        import sys
         while True:
-            data = process.stdout.read(65536) if process.stdout is not None else b""
+            data = process.stdout.read(1 << 20) if process.stdout is not None else b""
             if not data:
                 break
             data = pending + data
@@ -422,7 +422,9 @@ def _measure_over_scale(ffmpeg: str, master: Path, filter_chain: str,
             values.frombytes(data[:whole])
             if sys.byteorder != "little":
                 values.byteswap()
-            count += sum(1 for value in values if math.isfinite(value) and abs(value) > 1.0)
+            # Samples are visited one by one only in a chunk that has overs.
+            if values and (max(values) > 1.0 or min(values) < -1.0):
+                count += sum(1 for value in values if math.isfinite(value) and abs(value) > 1.0)
             pending = data[whole:]
     finally:
         if process.stdout is not None:
@@ -436,7 +438,12 @@ def _measure_over_scale(ffmpeg: str, master: Path, filter_chain: str,
 def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
            target_channels: Tuple[str, ...], options: contracts.PostOptions,
            fold_indices: Optional[Tuple[int, ...]], downmix: bool,
-           source_over_scale: int) -> EncodeResult:
+           source_over_scale: int, notes: Sequence[str] = ()) -> EncodeResult:
+    """Encode [start, end) of the master and verify the result by decoding it.
+
+    `fold_indices` are the master positions of `target_channels` when some
+    channels are left out; `notes` are warnings the caller already has.
+    """
     codec = options.codec.lower()
     spec = CODECS.get(codec)
     if spec is None:
@@ -465,7 +472,7 @@ def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
         start, end, info, target_layout, fold_indices, downmix, rate,
         sample_format, bits, dither,
     )
-    messages = []
+    messages = list(notes)
     if rate != info.rate:
         messages.append(
             "%s supports only fixed sample rates; resampled %d Hz to %d Hz"

@@ -1,27 +1,38 @@
 """Streaming probe and analysis of one audio stream.
 
-`probe` reads container metadata with ffprobe. `scan` decodes the selected
-sample range exactly once as interleaved little-endian float64: every chunk is
-folded into per-channel and per-channel-pair sums, so memory stays bounded no
-matter how long the file is. Loudness is measured by ffmpeg's EBU R128 filter
-on the same sample range instead of loading the audio.
+`probe` reads container metadata with ffprobe. `survey` decodes the selected
+sample range once and reduces it block by block with whole-block primitives:
+one integer mask turns a block into magnitudes, `max` of a channel slice gives
+its peak, byte comparisons find digital silence. Python visits single samples
+only inside the few blocks that hold a program boundary, which is what makes
+every boundary exact. `Survey.measure` then describes any number of ranges
+from the per-block table plus two ffmpeg filter graphs run side by side: one
+sums the channel products, one measures EBU R128 loudness.
+
+Memory does not depend on the length of the audio beyond that table: one peak
+per channel and three more words per block.
 
 The public result keeps both unpadded sample positions (`trim_start`,
 `trim_end`, `sections`) and the `Analysis` contract whose times are relative to
-the selected range.
+the measured range.
 """
 from __future__ import annotations
 
 import array
+import bisect
+import functools
 import json
 import math
+import operator
 import re
+import struct
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from ..contracts import (
     Analysis,
@@ -45,6 +56,17 @@ _STDERR_LIMIT = 64 * 1024
 _STDOUT_CHUNK = 1 << 20
 _PROBE_OUTPUT_LIMIT = 8 << 20
 
+# Frames reduced by one set of whole-block calls. A block is the unit of the
+# boundary search, so it shrinks when `split_gap_s` is shorter than two blocks.
+_BLOCK_FRAMES = 4096
+
+# Ranges measured by one ffmpeg process, and channel products carried by one
+# stream of its graph. Eight is the widest channel count every ffmpeg names.
+_RANGE_BATCH = 16
+_PRODUCT_GROUP = 8
+_PRODUCT_LAYOUT = FFMPEG_DEFAULT_LAYOUT[_PRODUCT_GROUP]
+_SUM_FILTERS = ("amultiply", "aintegral", "pan", "concat")
+
 # Two nonsilent channels are duplicates when the residual after the optimal
 # positive gain is at most this fraction of the duplicated channel's energy.
 # Integer PCM additionally gets one decoded quantum of allowance, so a gain
@@ -63,9 +85,19 @@ _SAMPLE_BITS = {
 
 _FLOAT_FORMATS = ("flt", "dbl")
 
+# Decoded sample formats that binary32 holds exactly; everything else is read
+# as binary64.
+_SINGLE_PRECISION = ("u8", "s16", "flt")
+
 _INFINITY = float("inf")
+_ABOVE_FULL_SCALE = (1.0).__lt__
+_IS_ZERO = (0.0).__eq__
+_LITTLE_ENDIAN = sys.byteorder == "little"
 
 _NUMBER = r"(-?(?:\d+(?:\.\d*)?|\.\d+)|[-+]?inf|nan)"
+
+# (peak per channel, samples over full scale, zero-pattern labels or None)
+_Stats = Tuple[List[float], int, Optional[Tuple[int, ...]]]
 
 
 @dataclass(frozen=True)
@@ -88,18 +120,6 @@ class Scan:
     trim_start: int
     trim_end: int
     sections: Tuple[Tuple[int, int], ...]
-    over_full_scale: int
-
-
-@dataclass(frozen=True)
-class _Measures:
-    frames: int
-    peaks: Tuple[float, ...]
-    energies: Tuple[float, ...]
-    trim_start: int
-    trim_end: int
-    sections: Tuple[Tuple[int, int], ...]
-    duplicates: Tuple[Tuple[str, str], ...]
     over_full_scale: int
 
 
@@ -161,6 +181,82 @@ def probe(path: Path) -> StreamInfo:
     )
 
 
+def survey(
+    path: Path,
+    threshold_db: float = -80.0,
+    min_silence_s: float = 0.2,
+    split_gap_s: float = 2.0,
+    start_sample: int = 0,
+    end_sample: Optional[int] = None,
+    info: Optional[StreamInfo] = None,
+) -> "Survey":
+    """Decode [start_sample, end_sample) once and locate the program in it.
+
+    All returned sample positions are unpadded offsets from `start_sample`.
+    """
+    threshold, min_silence, split_gap = _check_request(
+        threshold_db, min_silence_s, split_gap_s, start_sample, end_sample
+    )
+    source = Path(path)
+    if info is None:
+        info = probe(source)
+    linear = 10.0 ** (threshold / 20.0)
+    wide = info.sample_fmt.rstrip("p").lower() not in _SINGLE_PRECISION
+    raw_format = "f64le" if wide else "f32le"
+    reader = _BlockReader(
+        channels=len(info.channels),
+        width=8 if wide else 4,
+        linear=linear,
+        gap_samples=split_gap * info.rate,
+    )
+    args = [
+        tool("ffmpeg"),
+        "-nostdin",
+        "-hide_banner",
+        "-nostats",
+        "-loglevel", "error",
+        "-i", str(source),
+        "-map", "0:a:0",
+        "-af", _trim_filter(start_sample, end_sample),
+        "-f", raw_format,
+        "-c:a", "pcm_" + raw_format,
+        "pipe:1",
+    ]
+    _, stderr = _run(args, consume=reader.feed)
+    reader.finish(stderr)
+
+    frames = reader.frames
+    min_samples = min_silence * info.rate
+    if reader.first_loud is None:
+        trim_start = 0
+        trim_end = 0
+        sections = ()  # type: Tuple[Tuple[int, int], ...]
+    else:
+        first_loud = reader.first_loud
+        trim_start = first_loud if _at_least(first_loud, min_samples) else 0
+        if _at_least(frames - reader.program_end, min_samples):
+            trim_end = reader.program_end
+        else:
+            trim_end = frames
+        bounds = []
+        begin = trim_start
+        for gap_start, gap_end in reader.gaps:
+            bounds.append((begin, gap_start))
+            begin = gap_end
+        bounds.append((begin, trim_end))
+        sections = tuple(bounds)
+    return Survey(
+        info=info,
+        frames=frames,
+        trim_start=trim_start,
+        trim_end=trim_end,
+        sections=sections,
+        offset=start_sample,
+        linear=linear,
+        table=reader.table,
+    )
+
+
 def scan(
     path: Path,
     threshold_db: float = -80.0,
@@ -169,11 +265,43 @@ def scan(
     start_sample: int = 0,
     end_sample: Optional[int] = None,
 ) -> Scan:
-    """Decode [start_sample, end_sample) once and describe the program in it.
+    """Describe the whole of [start_sample, end_sample).
 
-    All returned sample positions are unpadded offsets from `start_sample`.
     Times in `Analysis` are relative to the same selected range.
     """
+    _check_request(threshold_db, min_silence_s, split_gap_s, start_sample, end_sample)
+    info = probe(Path(path))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # The loudness of the whole range does not depend on what the survey
+        # finds, so the meter runs beside it instead of after it.
+        meter = pool.submit(_measure_loudness, info, [(start_sample, end_sample)])
+        try:
+            found = survey(
+                path,
+                threshold_db=threshold_db,
+                min_silence_s=min_silence_s,
+                split_gap_s=split_gap_s,
+                start_sample=start_sample,
+                end_sample=end_sample,
+                info=info,
+            )
+        except BaseException:
+            meter.exception()
+            raise
+        if not found.frames:
+            # ffmpeg has no summary for an empty stream; there is none to give.
+            meter.exception()
+            return found.measure(((0, 0),))[0]
+        return found.measure(((0, found.frames),), loudness=meter.result())[0]
+
+
+def _check_request(
+    threshold_db: float,
+    min_silence_s: float,
+    split_gap_s: float,
+    start_sample: int,
+    end_sample: Optional[int],
+) -> Tuple[float, float, float]:
     threshold = _finite_float(threshold_db, "threshold_db")
     min_silence = _finite_float(min_silence_s, "min_silence_s")
     split_gap = _finite_float(split_gap_s, "split_gap_s")
@@ -190,289 +318,453 @@ def scan(
             raise UsageError("end_sample must be an integer or None")
         if end_sample < start_sample:
             raise UsageError("end_sample must not precede start_sample")
-
-    source = Path(path)
-    info = probe(source)
-    linear = 10.0 ** (threshold / 20.0)
-    accumulator = _Accumulator(
-        names=info.channels,
-        linear=linear,
-        quantization=_quantization_step(info),
-        min_silence_samples=min_silence * info.rate,
-        split_gap_samples=split_gap * info.rate,
-    )
-    filter_chain = _trim_filter(start_sample, end_sample)
-    args = [
-        tool("ffmpeg"),
-        "-nostdin",
-        "-hide_banner",
-        "-nostats",
-        "-loglevel", "error",
-        "-i", str(source),
-        "-map", "0:a:0",
-        "-af", filter_chain,
-        "-f", "f64le",
-        "-c:a", "pcm_f64le",
-        "pipe:1",
-    ]
-    _, stderr = _run(args, consume=accumulator.feed)
-    measures = accumulator.finish(stderr)
-
-    frame_count = measures.frames
-    total_energy = sum(measures.energies)
-    if total_energy < 0.0:
-        total_energy = 0.0
-    channels = []
-    for index, name in enumerate(info.channels):
-        peak = measures.peaks[index]
-        energy = measures.energies[index]
-        peak_dbfs = 20.0 * math.log10(peak) if peak > 0.0 else None
-        rms_dbfs = None
-        if frame_count > 0 and energy > 0.0:
-            rms_dbfs = 10.0 * math.log10(energy / frame_count)
-        channels.append(
-            ChannelStats(
-                name=name,
-                peak_dbfs=peak_dbfs,
-                rms_dbfs=rms_dbfs,
-                active=peak >= linear,
-                energy_share=(energy / total_energy) if total_energy > 0.0 else 0.0,
-            )
-        )
-
-    if frame_count == 0:
-        loudness = Loudness(None, None, None)
-    else:
-        loudness = _measure_loudness(source, filter_chain, stderr)
-    duration = frame_count / info.rate
-    if not measures.sections:
-        leading = duration
-        trailing = duration
-    else:
-        leading = measures.trim_start / info.rate
-        trailing = (frame_count - measures.trim_end) / info.rate
-    active_names = tuple(item.name for item in channels if item.active)
-    analysis = Analysis(
-        duration_s=duration,
-        rate=info.rate,
-        layout=info.layout,
-        effective_layout=layout_name(active_names) if active_names else "",
-        channels=tuple(channels),
-        loudness=loudness,
-        leading_silence_s=leading,
-        trailing_silence_s=trailing,
-        sections=tuple(
-            (begin / info.rate, end / info.rate) for begin, end in measures.sections
-        ),
-        duplicates=measures.duplicates,
-    )
-    return Scan(
-        info=info,
-        analysis=analysis,
-        frames=frame_count,
-        trim_start=measures.trim_start,
-        trim_end=measures.trim_end,
-        sections=measures.sections,
-        over_full_scale=measures.over_full_scale,
-    )
+    return threshold, min_silence, split_gap
 
 
-class _Accumulator:
-    """Fold decoded interleaved float64 chunks into bounded summary state."""
-
-    __slots__ = (
-        "_names",
-        "_linear",
-        "_quantization",
-        "_min_samples",
-        "_split_samples",
-        "_channels",
-        "_frame_bytes",
-        "_carry",
-        "_frames",
-        "_peaks",
-        "_energies",
-        "_cross",
-        "_mismatches",
-        "_first_loud",
-        "_pending_silence",
-        "_section_start",
-        "_sections",
-        "_over_full_scale",
-    )
+class Survey:
+    """Program boundaries of one decoded range and the table to measure it."""
 
     def __init__(
         self,
-        names: Sequence[str],
+        info: StreamInfo,
+        frames: int,
+        trim_start: int,
+        trim_end: int,
+        sections: Tuple[Tuple[int, int], ...],
+        offset: int,
         linear: float,
-        quantization: float,
-        min_silence_samples: float,
-        split_gap_samples: float,
+        table: "_Table",
     ) -> None:
-        self._names = tuple(names)
+        self.info = info
+        self.frames = frames
+        self.trim_start = trim_start
+        self.trim_end = trim_end
+        self.sections = sections
+        self._offset = offset
         self._linear = linear
-        self._quantization = quantization
-        self._min_samples = min_silence_samples
-        self._split_samples = split_gap_samples
-        self._channels = len(self._names)
-        self._frame_bytes = 8 * self._channels
-        self._carry = b""
-        self._frames = 0
-        self._peaks = [0.0] * self._channels
-        self._energies = [0.0] * self._channels
-        self._cross = [[0.0] * self._channels for _ in range(self._channels)]
-        self._mismatches = [[0] * self._channels for _ in range(self._channels)]
-        self._first_loud = None  # type: Optional[int]
-        self._pending_silence = 0
-        self._section_start = 0
-        self._sections = []  # type: List[Tuple[int, int]]
-        self._over_full_scale = 0
+        self._table = table
 
-    def feed(self, chunk: bytes) -> None:
-        data = self._carry + chunk if self._carry else chunk
-        usable = len(data) - (len(data) % self._frame_bytes)
-        if usable == 0:
-            self._carry = data
-            return
-        self._carry = data[usable:]
-        samples = array.array("d")
-        samples.frombytes(memoryview(data)[:usable])
-        if sys.byteorder != "little":
-            samples.byteswap()
-        self._fold(samples)
+    def outline(self, begin: int, end: int) -> Tuple[Tuple[str, ...], int]:
+        """Active channels and over-full-scale samples of [begin, end).
 
-    def _fold(self, samples: "array.array[float]") -> None:
-        channels = self._channels
-        peaks = self._peaks
-        energies = self._energies
-        cross = self._cross
-        mismatches = self._mismatches
-        linear = self._linear
-        frame = self._frames
-        first_loud = self._first_loud
-        pending = self._pending_silence
-        section_start = self._section_start
-        sections = self._sections
-        over = self._over_full_scale
-        min_samples = self._min_samples
-        split_samples = self._split_samples
+        Read from the table alone, so it costs no pass over the file.
+        """
+        peaks, over_full_scale, _ = self._table.reduce(
+            self._table.span(begin, end, self.frames)
+        )
+        active = tuple(
+            name for name, peak in zip(self.info.channels, peaks) if peak >= self._linear
+        )
+        return active, over_full_scale
 
-        for base in range(0, len(samples), channels):
-            loud = False
-            for channel in range(channels):
-                value = samples[base + channel]
-                magnitude = -value if value < 0.0 else value
-                if magnitude > peaks[channel]:
-                    peaks[channel] = magnitude
-                energies[channel] += value * value
-                if 1.0 < magnitude < _INFINITY:
-                    over += 1
-                if magnitude >= linear:
-                    loud = True
-            if channels > 1:
-                for left in range(channels):
-                    left_value = samples[base + left]
-                    left_zero = left_value == 0.0
-                    row = cross[left]
-                    mismatch_row = mismatches[left]
-                    for right in range(left + 1, channels):
-                        right_value = samples[base + right]
-                        row[right] += left_value * right_value
-                        if left_zero != (right_value == 0.0):
-                            mismatch_row[right] += 1
-            if loud:
-                if first_loud is None:
-                    first_loud = frame
-                    if _at_least(frame, min_samples):
-                        section_start = frame
-                    else:
-                        section_start = 0
-                elif pending > 0 and _at_least(pending, split_samples):
-                    sections.append((section_start, frame - pending))
-                    section_start = frame
-                pending = 0
-            elif first_loud is not None:
-                pending += 1
-            frame += 1
+    def measure(
+        self,
+        ranges: Sequence[Tuple[int, int]],
+        loudness: Optional[Sequence[Loudness]] = None,
+    ) -> List[Scan]:
+        """Analyse each [begin, end) on its own, as if it were the whole file.
 
-        self._frames = frame
-        self._first_loud = first_loud
-        self._pending_silence = pending
-        self._section_start = section_start
-        self._over_full_scale = over
+        A range must start and end where the survey placed a boundary: the
+        edges of the surveyed range, of the program and of its sections. All
+        ranges share one decode for the channel sums and one for loudness,
+        side by side. `loudness`, when the caller already has it, holds one
+        entry per non-empty range.
+        """
+        spans = [self._table.span(begin, end, self.frames) for begin, end in ranges]
+        audible = [
+            (self._offset + begin, self._offset + end) for begin, end in ranges if end > begin
+        ]
+        if not audible:
+            sums = []  # type: List[List[float]]
+            meters = []  # type: List[Loudness]
+        elif loudness is not None:
+            sums = _measure_sums(self.info, audible)
+            meters = list(loudness)
+        else:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                meter = pool.submit(_measure_loudness, self.info, audible)
+                sums = _measure_sums(self.info, audible)
+                meters = meter.result()
+        measured = iter(zip(sums, meters))
+        results = []
+        for (begin, end), span in zip(ranges, spans):
+            if end > begin:
+                products, level = next(measured)
+            else:
+                products, level = None, Loudness(None, None, None)
+            results.append(self._describe(begin, end, span, products, level))
+        return results
 
-    def finish(self, stderr: bytes) -> _Measures:
-        if self._carry:
-            raise CaptureFailed(
-                "ffmpeg returned a truncated PCM stream (%d trailing bytes): %s"
-                % (len(self._carry), _stderr_text(stderr) or "no diagnostic output")
+    def _describe(
+        self,
+        begin: int,
+        end: int,
+        span: Tuple[int, int],
+        products: Optional[Sequence[float]],
+        loudness: Loudness,
+    ) -> Scan:
+        info = self.info
+        count = len(info.channels)
+        frames = end - begin
+        peaks, over_full_scale, mismatched = self._table.reduce(span)
+        energies = [0.0] * count
+        cross = {}  # type: Dict[Tuple[int, int], float]
+        if products is not None:
+            for value, (left, right) in zip(products, _pairs(count)):
+                if left == right:
+                    energies[left] = value
+                else:
+                    cross[(left, right)] = value
+        total_energy = sum(energies)
+        if total_energy < 0.0:
+            total_energy = 0.0
+        channels = []
+        for index, name in enumerate(info.channels):
+            peak = peaks[index]
+            energy = energies[index]
+            peak_dbfs = 20.0 * math.log10(peak) if peak > 0.0 else None
+            rms_dbfs = None
+            if frames > 0 and energy > 0.0:
+                rms_dbfs = 10.0 * math.log10(energy / frames)
+            channels.append(
+                ChannelStats(
+                    name=name,
+                    peak_dbfs=peak_dbfs,
+                    rms_dbfs=rms_dbfs,
+                    active=peak >= self._linear,
+                    energy_share=(energy / total_energy) if total_energy > 0.0 else 0.0,
+                )
             )
-        frames = self._frames
-        peaks = tuple(self._peaks)
-        energies = tuple(self._energies)
-        duplicates = self._duplicates(peaks, energies, frames)
 
-        if self._first_loud is None:
+        sections = tuple(
+            (max(first, begin) - begin, min(last, end) - begin)
+            for first, last in self.sections
+            if first < end and last > begin
+        )
+        duration = frames / info.rate
+        if sections:
+            trim_start = sections[0][0]
+            trim_end = sections[-1][1]
+            leading = trim_start / info.rate
+            trailing = (frames - trim_end) / info.rate
+        else:
             trim_start = 0
             trim_end = 0
-            sections = ()  # type: Tuple[Tuple[int, int], ...]
-        else:
-            first_loud = self._first_loud
-            trim_start = first_loud if _at_least(first_loud, self._min_samples) else 0
-            last_loud = frames - 1 - self._pending_silence
-            if _at_least(self._pending_silence, self._min_samples):
-                trim_end = last_loud + 1
-            else:
-                trim_end = frames
-            sections = tuple(self._sections) + ((self._section_start, trim_end),)
-
-        return _Measures(
+            leading = duration
+            trailing = duration
+        active_names = tuple(item.name for item in channels if item.active)
+        analysis = Analysis(
+            duration_s=duration,
+            rate=info.rate,
+            layout=info.layout,
+            effective_layout=layout_name(active_names) if active_names else "",
+            channels=tuple(channels),
+            loudness=loudness,
+            leading_silence_s=leading,
+            trailing_silence_s=trailing,
+            sections=tuple((first / info.rate, last / info.rate) for first, last in sections),
+            duplicates=_duplicates(
+                info.channels, peaks, energies, cross, mismatched, frames,
+                _quantization_step(info),
+            ),
+        )
+        return Scan(
+            info=info,
+            analysis=analysis,
             frames=frames,
-            peaks=peaks,
-            energies=energies,
             trim_start=trim_start,
             trim_end=trim_end,
             sections=sections,
-            duplicates=duplicates,
-            over_full_scale=self._over_full_scale,
+            over_full_scale=over_full_scale,
         )
 
-    def _duplicates(
-        self,
-        peaks: Tuple[float, ...],
-        energies: Tuple[float, ...],
-        frames: int,
-    ) -> Tuple[Tuple[str, str], ...]:
-        found = []
-        for left in range(self._channels):
-            if peaks[left] <= 0.0 or energies[left] <= 0.0:
+
+class _Table:
+    """Per-segment measurements, in stream order.
+
+    A segment is one block, or the part of a block on one side of a program
+    boundary, so every boundary the survey reports is a segment edge and a
+    range between two boundaries is a run of whole segments.
+    """
+
+    __slots__ = ("starts", "peaks", "overs", "zeros")
+
+    def __init__(self, channels: int) -> None:
+        self.starts = array.array("q")
+        self.peaks = [array.array("d") for _ in range(channels)]
+        self.overs = array.array("q")
+        # None while every channel has the same pattern of exact zeros in the
+        # segment; otherwise one label per channel, equal for equal patterns.
+        self.zeros = []  # type: List[Optional[Tuple[int, ...]]]
+
+    def insert(self, index: int, start: int, stats: _Stats) -> None:
+        peaks, overs, zeros = stats
+        self.starts.insert(index, start)
+        for column, peak in zip(self.peaks, peaks):
+            column.insert(index, peak)
+        self.overs.insert(index, overs)
+        self.zeros.insert(index, zeros)
+
+    def replace(self, index: int, stats: _Stats) -> None:
+        peaks, overs, zeros = stats
+        for column, peak in zip(self.peaks, peaks):
+            column[index] = peak
+        self.overs[index] = overs
+        self.zeros[index] = zeros
+
+    def span(self, begin: int, end: int, frames: int) -> Tuple[int, int]:
+        """Segment indexes covering [begin, end), which must lie on edges."""
+        starts = self.starts
+        count = len(starts)
+        first = bisect.bisect_left(starts, begin)
+        last = bisect.bisect_left(starts, end)
+        aligned = 0 <= begin <= end <= frames
+        if aligned and begin < frames:
+            aligned = first < count and starts[first] == begin
+        if aligned and end < frames:
+            aligned = last < count and starts[last] == end
+        if not aligned:
+            raise ValueError(
+                "samples %d..%d are not delimited by surveyed boundaries" % (begin, end)
+            )
+        return first, last
+
+    def reduce(self, span: Tuple[int, int]) -> Tuple[List[float], int, Set[Tuple[int, int]]]:
+        """Peaks, over-full-scale count and zero-pattern mismatches of a span."""
+        first, last = span
+        if first >= last:
+            return [0.0] * len(self.peaks), 0, set()
+        peaks = [max(column[first:last]) for column in self.peaks]
+        mismatched = set()  # type: Set[Tuple[int, int]]
+        for labels in set(self.zeros[first:last]):
+            if labels is None:
                 continue
-            for right in range(left + 1, self._channels):
-                if peaks[right] <= 0.0 or energies[right] <= 0.0:
-                    continue
-                if self._mismatches[left][right]:
-                    continue
-                cross = self._cross[left][right]
-                if cross <= 0.0:
-                    continue
-                gain = cross / energies[left]
-                residual = energies[right] - gain * cross
-                if residual < 0.0:
-                    residual = 0.0
-                allowed = _DUPLICATE_TOLERANCE * energies[right]
-                if self._quantization > 0.0:
-                    # Integer PCM lands on exact multiples of one step. A gain
-                    # copy rounds both channels independently; allow that
-                    # quantisation floor in addition to the float roundoff.
-                    allowed += (
-                        frames
-                        * self._quantization
-                        * self._quantization
-                        * (1.0 + gain * gain)
-                    )
-                if residual <= allowed:
-                    found.append((self._names[left], self._names[right]))
-        return tuple(found)
+            for left in range(len(labels)):
+                for right in range(left + 1, len(labels)):
+                    if labels[left] != labels[right]:
+                        mismatched.add((left, right))
+        return peaks, sum(self.overs[first:last]), mismatched
+
+
+class _BlockReader:
+    """Turn the decoded PCM stream into a `_Table` and exact loud/silent edges.
+
+    A frame is loud when any channel reaches the threshold. Only three things
+    need a sample position: the first loud frame, the last one, and the two
+    ends of every silent run long enough to separate sections. A run that long
+    always swallows at least one whole silent block, because a block is never
+    longer than half the gap, so runs are found from block peaks alone and
+    only the loud blocks on either side of a candidate run are searched.
+    """
+
+    def __init__(
+        self, channels: int, width: int, linear: float, gap_samples: float
+    ) -> None:
+        self._channels = channels
+        self._width = width
+        self._typecode = "d" if width == 8 else "f"
+        self._linear = linear
+        # Smallest silent run, in frames, that separates two sections.
+        self._gap = max(1, int(math.ceil(gap_samples - _SAMPLE_EPS)))
+        self._block_frames = max(1, min(_BLOCK_FRAMES, (self._gap + 1) // 2))
+        self._frame_bytes = channels * width
+        self._block_bytes = self._block_frames * self._frame_bytes
+        self._pending = bytearray()
+        self._silent_blocks = 0
+        # Last loud block: magnitudes, first frame, index of its last segment.
+        self._tail = None  # type: Optional[Tuple[array.array, int, int]]
+        self.table = _Table(channels)
+        self.frames = 0
+        self.first_loud = None  # type: Optional[int]
+        self.program_end = 0
+        self.gaps = []  # type: List[Tuple[int, int]]
+
+    def feed(self, chunk: bytes) -> None:
+        pending = self._pending
+        pending += chunk
+        size = self._block_bytes
+        if len(pending) < size:
+            return
+        data = bytes(pending)
+        whole = len(data) - len(data) % size
+        for offset in range(0, whole, size):
+            self._block(data[offset:offset + size])
+        self._pending = bytearray(data[whole:])
+
+    def finish(self, stderr: bytes) -> None:
+        rest = bytes(self._pending)
+        self._pending = bytearray()
+        if len(rest) % self._frame_bytes:
+            raise CaptureFailed(
+                "ffmpeg returned a truncated PCM stream (%d trailing bytes): %s"
+                % (len(rest) % self._frame_bytes,
+                   _stderr_text(stderr) or "no diagnostic output")
+            )
+        if rest:
+            self._block(rest)
+        if self._tail is not None:
+            samples, start, _ = self._tail
+            self.program_end = (
+                start + _last_loud_frame(samples, self._channels, self._linear) + 1
+            )
+            self._split_tail(self.program_end)
+
+    def _block(self, raw: bytes) -> None:
+        channels = self._channels
+        start = self.frames
+        samples = _magnitudes(raw, self._width, self._typecode)
+        stats = _reduce(samples, channels, self._width)
+        self.frames = start + len(raw) // self._frame_bytes
+        table = self.table
+        if not max(stats[0]) >= self._linear:
+            table.insert(len(table.starts), start, stats)
+            if self.first_loud is not None:
+                self._silent_blocks += 1
+            return
+
+        head = 0
+        if self.first_loud is None:
+            head = _first_loud_frame(samples, channels, self._linear)
+            self.first_loud = start + head
+        elif self._silent_blocks and self._longest_run() >= self._gap:
+            tail_samples, tail_start, _ = self._tail
+            gap_start = (
+                tail_start + _last_loud_frame(tail_samples, channels, self._linear) + 1
+            )
+            first = _first_loud_frame(samples, channels, self._linear)
+            if start + first - gap_start >= self._gap:
+                self.gaps.append((gap_start, start + first))
+                self._split_tail(gap_start)
+                head = first
+        if head:
+            cut = head * channels
+            table.insert(
+                len(table.starts), start, _reduce(samples[:cut], channels, self._width)
+            )
+            table.insert(
+                len(table.starts), start + head,
+                _reduce(samples[cut:], channels, self._width),
+            )
+        else:
+            table.insert(len(table.starts), start, stats)
+        self._tail = (samples, start, len(table.starts) - 1)
+        self._silent_blocks = 0
+
+    def _longest_run(self) -> int:
+        """Upper bound of the silent run that ends in the current loud block."""
+        block = self._block_frames
+        return self._silent_blocks * block + 2 * (block - 1)
+
+    def _split_tail(self, boundary: int) -> None:
+        """Make `boundary`, inside the last loud block, a segment edge."""
+        samples, start, index = self._tail
+        channels = self._channels
+        if boundary >= start + len(samples) // channels:
+            return
+        table = self.table
+        first = (table.starts[index] - start) * channels
+        cut = (boundary - start) * channels
+        table.replace(index, _reduce(samples[first:cut], channels, self._width))
+        table.insert(index + 1, boundary, _reduce(samples[cut:], channels, self._width))
+
+
+@functools.lru_cache(maxsize=8)
+def _sign_mask(size: int, width: int) -> int:
+    return int.from_bytes((b"\xff" * (width - 1) + b"\x7f") * (size // width), "little")
+
+
+def _magnitudes(raw: bytes, width: int, typecode: str) -> "array.array[float]":
+    """Absolute values of little-endian IEEE samples, without a sample loop."""
+    size = len(raw)
+    cleared = int.from_bytes(raw, "little") & _sign_mask(size, width)
+    samples = array.array(typecode)
+    samples.frombytes(cleared.to_bytes(size, "little"))
+    if not _LITTLE_ENDIAN:
+        samples.byteswap()
+    return samples
+
+
+def _reduce(samples: "array.array[float]", channels: int, width: int) -> _Stats:
+    """Measure interleaved magnitudes with one slice per channel."""
+    top = width - 1 if _LITTLE_ENDIAN else 0
+    peaks = []
+    marks = []  # type: List[object]
+    overs = 0
+    for channel in range(channels):
+        column = samples[channel::channels]
+        raw = column.tobytes()
+        if raw == bytes(len(raw)):
+            peaks.append(0.0)
+            marks.append(True)
+            continue
+        peak = max(column)
+        if peak != peak:
+            # `max` returns a leading NaN; a NaN is neither loud nor a peak.
+            peak = max([value for value in column if value == value] or [0.0])
+        peaks.append(peak)
+        if peak > 1.0:
+            overs += sum(map(_ABOVE_FULL_SCALE, column)) - column.count(_INFINITY)
+        mark = None
+        # A zero sample has a zero top byte. So do values too small for any
+        # real capture, hence the exact test behind this cheap one.
+        if b"\0" in raw[top::width]:
+            zeros = bytes(map(_IS_ZERO, column))
+            if b"\1" in zeros:
+                mark = zeros
+        marks.append(mark)
+    first = {}  # type: Dict[object, int]
+    labels = tuple(first.setdefault(mark, index) for index, mark in enumerate(marks))
+    return peaks, overs, labels if len(first) > 1 else None
+
+
+def _first_loud_frame(samples: "array.array[float]", channels: int, linear: float) -> int:
+    for position, value in enumerate(samples):
+        if value >= linear:
+            return position // channels
+    raise CaptureFailed("no sample reaches the threshold in a block measured as loud")
+
+
+def _last_loud_frame(samples: "array.array[float]", channels: int, linear: float) -> int:
+    for position in range(len(samples) - 1, -1, -1):
+        if samples[position] >= linear:
+            return position // channels
+    raise CaptureFailed("no sample reaches the threshold in a block measured as loud")
+
+
+def _duplicates(
+    names: Sequence[str],
+    peaks: Sequence[float],
+    energies: Sequence[float],
+    cross: Dict[Tuple[int, int], float],
+    mismatched: Set[Tuple[int, int]],
+    frames: int,
+    quantization: float,
+) -> Tuple[Tuple[str, str], ...]:
+    found = []
+    for left in range(len(names)):
+        if peaks[left] <= 0.0 or energies[left] <= 0.0:
+            continue
+        for right in range(left + 1, len(names)):
+            if peaks[right] <= 0.0 or energies[right] <= 0.0:
+                continue
+            if (left, right) in mismatched:
+                continue
+            product = cross[(left, right)]
+            if product <= 0.0:
+                continue
+            gain = product / energies[left]
+            residual = energies[right] - gain * product
+            if residual < 0.0:
+                residual = 0.0
+            allowed = _DUPLICATE_TOLERANCE * energies[right]
+            if quantization > 0.0:
+                # Integer PCM lands on exact multiples of one step. A gain
+                # copy rounds both channels independently; allow that
+                # quantisation floor in addition to the float roundoff.
+                allowed += frames * quantization * quantization * (1.0 + gain * gain)
+            if residual <= allowed:
+                found.append((names[left], names[right]))
+    return tuple(found)
 
 
 def _at_least(count: int, threshold: float) -> bool:
@@ -494,30 +786,245 @@ def _trim_filter(start_sample: int, end_sample: Optional[int]) -> str:
     return trimmed + ",asetpts=N/SR/TB"
 
 
-def _measure_loudness(path: Path, filter_chain: str, previous_stderr: bytes) -> Loudness:
+def _pairs(channels: int) -> List[Tuple[int, int]]:
+    """Channel pairs whose products are summed; (c, c) is the energy of c."""
+    return [(left, right) for left in range(channels) for right in range(left, channels)]
+
+
+def _measure_loudness(
+    info: StreamInfo, ranges: Sequence[Tuple[int, Optional[int]]]
+) -> List[Loudness]:
+    """EBU R128 loudness of each absolute range; one meter per range."""
+    results = []  # type: List[Loudness]
+    for first in range(0, len(ranges), _RANGE_BATCH):
+        batch = ranges[first:first + _RANGE_BATCH]
+        parts = _fan_out(len(batch))
+        args = [
+            tool("ffmpeg"),
+            "-nostdin",
+            "-hide_banner",
+            "-nostats",
+            "-loglevel", "info",
+            "-i", str(info.path),
+            "-filter_complex",
+        ]
+        maps = []
+        for index, (begin, end) in enumerate(batch):
+            parts.append(
+                "%s%s,ebur128=peak=true[l%d]"
+                % (_range_input(index, len(batch)), _trim_filter(begin, end), index)
+            )
+            maps += ["-map", "[l%d]" % index]
+        _, stderr = _run(args + [";".join(parts)] + maps + ["-f", "null", "-"])
+        results.extend(_parse_loudness(stderr, len(batch), info.path))
+    return results
+
+
+def _measure_sums(
+    info: StreamInfo, ranges: Sequence[Tuple[int, int]]
+) -> List[List[float]]:
+    """Sum of every channel product of `_pairs`, over each absolute range."""
+    ffmpeg = tool("ffmpeg")
+    pairs = _pairs(len(info.channels))
+    if not _has_sum_filters(ffmpeg):
+        return _python_sums(info, ranges, pairs)
+    groups = [
+        pairs[first:first + _PRODUCT_GROUP]
+        for first in range(0, len(pairs), _PRODUCT_GROUP)
+    ]
+    slots = len(groups) * _PRODUCT_GROUP
+    results = []  # type: List[List[float]]
+    for first in range(0, len(ranges), _RANGE_BATCH):
+        batch = ranges[first:first + _RANGE_BATCH]
+        args = [
+            ffmpeg,
+            "-nostdin",
+            "-hide_banner",
+            "-nostats",
+            "-loglevel", "error",
+            "-i", str(info.path),
+            "-filter_complex", _sums_graph(batch, groups),
+            "-map", "[sums]",
+            "-c:a", "pcm_f64le",
+            "-f", "f64le",
+            "pipe:1",
+        ]
+        stdout, stderr = _run(args, stdout_limit=_PROBE_OUTPUT_LIMIT)
+        if len(stdout) != 8 * slots * len(batch):
+            raise CaptureFailed(
+                "ffmpeg returned %d bytes of channel sums for %s, expected %d: %s"
+                % (len(stdout), info.path, 8 * slots * len(batch),
+                   _stderr_text(stderr) or "no diagnostic output")
+            )
+        values = struct.unpack("<%dd" % (slots * len(batch)), stdout)
+        for index in range(len(batch)):
+            row = values[index * slots:(index + 1) * slots]
+            # Each group is padded to a full stream; the padding sits at its end.
+            results.append([
+                row[group * _PRODUCT_GROUP + slot]
+                for group, members in enumerate(groups)
+                for slot in range(len(members))
+            ])
+    return results
+
+
+def _fan_out(count: int) -> List[str]:
+    if count < 2:
+        return []
+    return ["[0:a:0]asplit=%d%s" % (count, "".join("[r%d]" % index for index in range(count)))]
+
+
+def _range_input(index: int, count: int) -> str:
+    return "[r%d]" % index if count > 1 else "[0:a:0]"
+
+
+def _sums_graph(
+    ranges: Sequence[Tuple[int, int]], groups: Sequence[Sequence[Tuple[int, int]]]
+) -> str:
+    """Filter graph that sums the channel products of every range in one decode.
+
+    Each range is widened to binary64, multiplied channel by channel,
+    integrated, and cut down to its last sample, which is the sum. The sums
+    leave as one stream "[sums]": range by range, group by group.
+    """
+    parts = _fan_out(len(ranges))
+    sums = []
+    for index, (begin, end) in enumerate(ranges):
+        taps = "".join(
+            "[a%d_%d][b%d_%d]" % (index, group, index, group) for group in range(len(groups))
+        )
+        parts.append(
+            "%s%s,aformat=sample_fmts=dblp,asplit=%d%s"
+            % (_range_input(index, len(ranges)), _trim_filter(begin, end),
+               2 * len(groups), taps)
+        )
+        for group, members in enumerate(groups):
+            padded = list(members) + [(0, 0)] * (_PRODUCT_GROUP - len(members))
+            for tap, side in (("a", 0), ("b", 1)):
+                routes = "|".join(
+                    "c%d=c%d" % (slot, pair[side]) for slot, pair in enumerate(padded)
+                )
+                parts.append(
+                    "[%s%d_%d]pan=%s|%s[%sx%d_%d]"
+                    % (tap, index, group, _PRODUCT_LAYOUT, routes, tap, index, group)
+                )
+            parts.append(
+                "[ax%d_%d][bx%d_%d]amultiply,aintegral,atrim=start_sample=%d[s%d_%d]"
+                % (index, group, index, group, end - begin - 1, index, group)
+            )
+            sums.append("[s%d_%d]" % (index, group))
+    if len(sums) == 1:
+        parts.append("%sanull[sums]" % sums[0])
+    else:
+        parts.append("%sconcat=n=%d:v=0:a=1[sums]" % ("".join(sums), len(sums)))
+    return ";".join(parts)
+
+
+@functools.lru_cache(maxsize=8)
+def _has_sum_filters(ffmpeg: str) -> bool:
+    """Whether this ffmpeg can sum channel products inside a filter graph."""
+    try:
+        listing = subprocess.run(
+            [ffmpeg, "-hide_banner", "-filters"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        return False
+    names = set()
+    for line in listing.stdout.decode("utf-8", "replace").splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and "->" in fields[2]:
+            names.add(fields[1])
+    return listing.returncode == 0 and names.issuperset(_SUM_FILTERS)
+
+
+def _python_sums(
+    info: StreamInfo, ranges: Sequence[Tuple[int, int]], pairs: Sequence[Tuple[int, int]]
+) -> List[List[float]]:
+    """The sums of `_measure_graph` for an ffmpeg without the filters it needs."""
+    channels = len(info.channels)
+    frame_bytes = 8 * channels
+    origin = min(begin for begin, _ in ranges)
+    totals = [[0.0] * len(pairs) for _ in ranges]
+    state = {"carry": b"", "frame": origin}
+
+    def feed(chunk: bytes) -> None:
+        data = state["carry"] + chunk
+        usable = len(data) - len(data) % frame_bytes
+        state["carry"] = data[usable:]
+        if not usable:
+            return
+        samples = array.array("d")
+        samples.frombytes(data[:usable])
+        if not _LITTLE_ENDIAN:
+            samples.byteswap()
+        start = state["frame"]
+        state["frame"] = stop = start + usable // frame_bytes
+        for row, (begin, end) in zip(totals, ranges):
+            first = max(begin, start)
+            last = min(end, stop)
+            if first >= last:
+                continue
+            part = samples[(first - start) * channels:(last - start) * channels]
+            columns = [part[channel::channels] for channel in range(channels)]
+            for slot, (left, right) in enumerate(pairs):
+                row[slot] = sum(map(operator.mul, columns[left], columns[right]), row[slot])
+
     args = [
         tool("ffmpeg"),
         "-nostdin",
         "-hide_banner",
         "-nostats",
-        "-loglevel", "info",
-        "-i", str(path),
+        "-loglevel", "error",
+        "-i", str(info.path),
         "-map", "0:a:0",
-        "-af", filter_chain + ",ebur128=peak=true",
-        "-f", "null",
-        "-",
+        "-af", _trim_filter(origin, max(end for _, end in ranges)),
+        "-f", "f64le",
+        "-c:a", "pcm_f64le",
+        "pipe:1",
     ]
-    _, stderr = _run(args)
+    _, stderr = _run(args, consume=feed)
+    if state["carry"]:
+        raise CaptureFailed(
+            "ffmpeg returned a truncated PCM stream (%d trailing bytes): %s"
+            % (len(state["carry"]), _stderr_text(stderr) or "no diagnostic output")
+        )
+    return totals
+
+
+_LOUDNESS_SUMMARY = re.compile(r"(?:\[Parsed_ebur128_(\d+)[^\]\n]*\][ \t]*)?Summary:")
+
+
+def _parse_loudness(stderr: bytes, count: int, path: Path) -> List[Loudness]:
+    """One `Loudness` per ebur128 instance, in the order the graph names them."""
     text = stderr.decode("utf-8", "replace")
+    marks = list(_LOUDNESS_SUMMARY.finditer(text))
+    if len(marks) != count:
+        raise CaptureFailed(
+            "ffmpeg reported %d EBU R128 summaries for %s, expected %d: %s"
+            % (len(marks), path, count, _stderr_text(stderr) or "no diagnostic output")
+        )
+    summaries = []
+    for position, mark in enumerate(marks):
+        stop = marks[position + 1].start() if position + 1 < count else len(text)
+        summaries.append((mark.group(1), position, text[mark.end():stop]))
+    if all(tag is not None for tag, _, _ in summaries):
+        # Filters are numbered in graph order, which is range order.
+        summaries.sort(key=lambda item: (int(item[0]), item[1]))
+    return [_loudness(summary, stderr, path) for _, _, summary in summaries]
+
+
+def _loudness(text: str, stderr: bytes, path: Path) -> Loudness:
     integrated_text = _summary_section(
         text, "Integrated loudness:", ("Loudness range:", "True peak:")
     )
     range_text = _summary_section(text, "Loudness range:", ("True peak:",))
     peak_text = _summary_section(text, "True peak:", ())
     if not integrated_text or not peak_text:
-        detail = _stderr_text(stderr) or _stderr_text(previous_stderr)
         raise CaptureFailed(
-            "ffmpeg did not report EBU R128 loudness for %s: %s" % (path, detail)
+            "ffmpeg did not report EBU R128 loudness for %s: %s"
+            % (path, _stderr_text(stderr))
         )
 
     integrated = _summary_number(integrated_text, r"\bI:\s*" + _NUMBER + r"\s+LUFS")
