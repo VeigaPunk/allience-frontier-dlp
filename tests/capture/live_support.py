@@ -30,6 +30,7 @@ from unittest import mock
 from afd import capture
 from afd.contracts import CaptureRequest, SampleSpec, tool
 from afd.formats import ff_to_pulse_map, layout_channels
+from tests.scratch import scratch_root as shared_scratch_root
 
 LIVE = os.environ.get("AFD_LIVE") == "1"
 
@@ -53,10 +54,7 @@ PLAYER_COMMS = ("pacat",)
 
 def scratch_base() -> Path:
     """Directory in which a test class creates its private scratch directory."""
-    override = os.environ.get("AFD_TEST_SCRATCH")
-    root = Path(override) if override else Path(tempfile.gettempdir())
-    root.mkdir(parents=True, exist_ok=True)
-    return root
+    return shared_scratch_root("capture-live")
 
 
 def tag_for(layout: str) -> str:

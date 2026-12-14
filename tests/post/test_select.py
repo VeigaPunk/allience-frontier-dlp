@@ -4,7 +4,7 @@ A capture sink that is 7.1 holds a 5.1 or a stereo program on its own
 positions and silence on the rest. Selecting the program's layout must write
 exactly those channels, untouched and in order, and must never throw away a
 channel that turned out to carry signal. Signals are synthesized with ffmpeg
-lavfi under /fast/scratch/afdlp/post/process-tests.
+lavfi under the test scratch directory (see ``tests/scratch.py``).
 """
 from __future__ import annotations
 
@@ -20,8 +20,9 @@ from pathlib import Path
 
 from afd import contracts, formats
 from afd.post import process
+from tests.scratch import scratch_root
 
-SCRATCH = Path("/fast/scratch/afdlp/post/process-tests")
+SCRATCH = scratch_root("post-process-tests")
 FFMPEG = contracts.tool("ffmpeg")
 FFPROBE = contracts.tool("ffprobe")
 HAVE_TOOLS = shutil.which(FFMPEG) is not None and shutil.which(FFPROBE) is not None
@@ -65,7 +66,6 @@ def _probe(path):
 @unittest.skipUnless(HAVE_TOOLS, "ffmpeg and ffprobe are required")
 class SelectTests(unittest.TestCase):
     def setUp(self):
-        SCRATCH.mkdir(parents=True, exist_ok=True)
         self.work = Path(tempfile.mkdtemp(prefix="select-", dir=str(SCRATCH)))
 
     def tearDown(self):

@@ -20,8 +20,9 @@ from pathlib import Path
 
 from afd import contracts, formats
 from afd.post import analyze, process
+from tests.scratch import scratch_root
 
-SCRATCH = Path("/fast/scratch/afdlp/post/process-tests")
+SCRATCH = scratch_root("post-process-tests")
 FFMPEG = contracts.tool("ffmpeg")
 FFPROBE = contracts.tool("ffprobe")
 HAVE_TOOLS = shutil.which(FFMPEG) is not None and shutil.which(FFPROBE) is not None
@@ -96,7 +97,6 @@ def _assert_finite_json(test, value):
 @unittest.skipUnless(HAVE_TOOLS, "ffmpeg and ffprobe are required")
 class PostProcessTests(unittest.TestCase):
     def setUp(self):
-        SCRATCH.mkdir(parents=True, exist_ok=True)
         self.work = Path(tempfile.mkdtemp(prefix="process-", dir=str(SCRATCH)))
 
     def tearDown(self):

@@ -17,6 +17,7 @@ from unittest import mock
 from afd.capture import _toolchain
 from afd.contracts import CaptureRequest, SampleSpec
 from afd.formats import waveex_pulse_map
+from tests.scratch import scratch_root as shared_scratch_root
 
 MOCK_DIR = Path(__file__).resolve().parent / "mocks"
 
@@ -34,10 +35,8 @@ _CAF_LABELS = {
 
 
 def scratch_root() -> Path:
-    """$AFD_TEST_SCRATCH, else the system temporary directory (which honours $TMPDIR)."""
-    root = Path(os.environ.get("AFD_TEST_SCRATCH") or tempfile.gettempdir())
-    root.mkdir(parents=True, exist_ok=True)
-    return root
+    """The capture tests' private directory for their temporary files."""
+    return shared_scratch_root("capture-tests")
 
 
 def scratch_dir(case, prefix: str = "afd-capture-") -> Path:

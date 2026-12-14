@@ -1,7 +1,7 @@
 """End-to-end codec and container tests for :func:`afd.post.process`.
 
-Masters are synthesized with ffmpeg ``lavfi`` under
-``/fast/scratch/afdlp/post/codec-tests``; the repository never stores media.
+Masters are synthesized with ffmpeg ``lavfi`` under the test scratch
+directory (see ``tests/scratch.py``); the repository never stores media.
 Every signal is a quarter second of one distinct sine per channel, so the
 tests can detect channel permutation or a silent downmix from the decoded
 samples alone. Lossless codecs are compared byte for byte against the decoded
@@ -26,12 +26,13 @@ import warnings
 
 from afd import contracts
 from afd.post import process
+from tests.scratch import scratch_root
 
 
 RATE = 48000
 DURATION_S = 0.25
 FRAMES = int(RATE * DURATION_S)
-SCRATCH_ROOT = Path("/fast/scratch/afdlp/post/codec-tests")
+SCRATCH_ROOT = scratch_root("post-codec-tests")
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # FFmpeg native channel order is FL FR FC LFE BL BR SL SR and, for the wide
@@ -92,7 +93,6 @@ class CodecIntegrationTests(unittest.TestCase):
             )
         cls.ffmpeg = ffmpeg
         cls.ffprobe = ffprobe
-        SCRATCH_ROOT.mkdir(parents=True, exist_ok=True)
         cls.tmpdir = Path(tempfile.mkdtemp(prefix="codec-cases-", dir=str(SCRATCH_ROOT)))
         cls.addClassCleanup(shutil.rmtree, cls.tmpdir, ignore_errors=True)
         cls.encoders = cls._list_encoders()
