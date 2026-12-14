@@ -18,8 +18,10 @@ from unittest import mock
 
 from afd import contracts, runner, session
 
+from .scratch import scratch_root
 
-SCRATCH = Path("/fast/scratch/afdlp/cli/session-worker")
+
+SCRATCH = scratch_root("session-tests")
 
 
 class FakeServer:

@@ -11,11 +11,13 @@ from unittest import mock
 from afd import cli
 from afd.contracts import Toolchain
 
+from .scratch import scratch_root
+
 
 class DoctorTests(unittest.TestCase):
     def setUp(self):
         self.environ = mock.patch.dict(os.environ, {
-            "AFD_CONFIG": "/fast/scratch/afdlp/cli/doctor-tests/no-config",
+            "AFD_CONFIG": str(scratch_root("doctor-tests") / "no-config"),
         }, clear=False)
         self.environ.start()
         self.addCleanup(self.environ.stop)

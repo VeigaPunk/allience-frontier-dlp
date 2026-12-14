@@ -24,6 +24,7 @@ import types
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from unittest import mock
 
 import afd
 from afd import runner
@@ -44,7 +45,9 @@ from afd.contracts import (
     TapRequest,
 )
 
-BASE = Path("/fast/scratch/afdlp/cli/runner-tests")
+from .scratch import scratch_root
+
+BASE = scratch_root("runner-tests")
 MODULE_NAMES = ("afd.server", "afd.capture", "afd.post")
 PACKAGE_NAMES = ("server", "capture", "post")
 SIGNALS = tuple(
@@ -129,6 +132,7 @@ class _Fakes:
         self.record_error: Optional[BaseException] = None
         self.process_error: Optional[BaseException] = None
         self.result_warnings: Tuple[str, ...] = ("test recorder warning",)
+        self.report_progress_first = True
         self.last_result: Optional[CaptureResult] = None
 
     # afd.server
@@ -147,7 +151,7 @@ class _Fakes:
         self.events.append("record")
         self.record_calls.append((request, stop, on_progress))
         request.master_path.write_bytes(b"fake master samples")
-        if on_progress is not None:
+        if on_progress is not None and self.report_progress_first:
             on_progress(Progress(elapsed_s=0.5, heard_audio=True, silent_for_s=0.0))
         if self.record_hook is not None:
             result = self.record_hook(request, stop, on_progress)
@@ -407,7 +411,7 @@ class RunnerPipelineTests(_RunnerTestCase):
         self.assertEqual(request.channels, ("FL", "FR"))
         self.assertEqual(request.master_path.parent, Path(os.environ["AFD_RUNTIME_DIR"]))
         self.assertTrue(request.master_path.name.startswith("master-"))
-        self.assertEqual(request.master_path.suffix, ".flac")
+        self.assertEqual(request.master_path.suffix, ".caf")
         self.assertEqual(request.backend, options.backend)
         self.assertEqual(request.duration_s, options.duration_s)
         self.assertEqual(request.stop_after_silence_s, options.stop_after_silence_s)
@@ -691,6 +695,86 @@ class RunnerCommandTests(_RunnerTestCase):
         self.assertEqual(summary.capture.stop_reason, "stop-event")
         self.assertTrue(fakes.process_calls[0]["master_existed"])
         self.assertFalse(fakes.record_calls[0][0].master_path.exists())
+
+    def _pid_reporter(self, pid_file: Path) -> List[str]:
+        code = (
+            "import os, pathlib, sys\n"
+            "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+        )
+        return [sys.executable, "-c", code, str(pid_file)]
+
+    def test_command_starts_only_once_the_recorder_is_recording(self) -> None:
+        fakes = self._new_fakes()
+        fakes.report_progress_first = False
+        pid_file = self.scratch / "late-child.pid"
+        started_before_progress: List[bool] = []
+
+        def record_then_report(
+            request: CaptureRequest,
+            stop: threading.Event,
+            on_progress: Optional[Any],
+        ) -> CaptureResult:
+            # A program that plays before the recorder is attached loses its first samples.
+            time.sleep(0.3)
+            started_before_progress.append(pid_file.exists())
+            on_progress(Progress(elapsed_s=0.3, heard_audio=False, silent_for_s=0.3))
+            if not stop.wait(10.0):
+                self.fail("the command never ran after the recorder reported progress")
+            return fakes.result(request)
+
+        fakes.record_hook = record_then_report
+        with _fake_packages(fakes):
+            summary = runner.run_capture(self._make_options(), command=self._pid_reporter(pid_file))
+
+        self._assert_no_watcher()
+        self.assertEqual(started_before_progress, [False])
+        self._wait_pid_file(pid_file)
+        self.assertEqual(summary.command_exit_status, 0)
+
+    def test_command_still_runs_when_the_recorder_never_reports_progress(self) -> None:
+        fakes = self._new_fakes()
+        fakes.report_progress_first = False
+        pid_file = self.scratch / "fallback-child.pid"
+
+        def silent_recorder(
+            request: CaptureRequest,
+            stop: threading.Event,
+            on_progress: Optional[Any],
+        ) -> CaptureResult:
+            if not stop.wait(10.0):
+                self.fail("the command was never started")
+            return fakes.result(request)
+
+        fakes.record_hook = silent_recorder
+        with _fake_packages(fakes), mock.patch.object(runner, "_RECORDER_READY_TIMEOUT_S", 0.05):
+            summary = runner.run_capture(self._make_options(), command=self._pid_reporter(pid_file))
+
+        self._wait_pid_file(pid_file)
+        self.assertEqual(summary.command_exit_status, 0)
+
+    def test_missing_command_fails_before_the_server_is_touched(self) -> None:
+        fakes = self._new_fakes()
+        with _fake_packages(fakes):
+            with self.assertRaises(CaptureFailed) as raised:
+                runner.run_capture(self._make_options(), command=["afd-test-no-such-player", "a.flac"])
+
+        self.assertIn("afd-test-no-such-player", str(raised.exception))
+        self.assertEqual(fakes.events, [])
+
+    def test_command_never_starts_after_the_recorder_failed(self) -> None:
+        fakes = self._new_fakes()
+        fakes.report_progress_first = False
+        fakes.record_error = CaptureFailed("recorder could not attach")
+        pid_file = self.scratch / "never-child.pid"
+
+        with _fake_packages(fakes):
+            with self.assertRaises(CaptureFailed):
+                runner.run_capture(self._make_options(), command=self._pid_reporter(pid_file))
+
+        self._assert_no_watcher()
+        time.sleep(0.2)
+        self.assertFalse(pid_file.exists(), "the program was started although nothing records it")
+        self.assertTrue(fakes.tap.closed)
 
     def test_recorder_failure_terminates_the_command(self) -> None:
         fakes = self._new_fakes()

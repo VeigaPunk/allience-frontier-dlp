@@ -1,8 +1,7 @@
 """Behavior of afd.config and the documented configuration precedence.
 
 Every lookup uses an explicit environ mapping whose XDG_CONFIG_HOME lives in a
-temporary directory under /fast/scratch, so the developer's own configuration
-never influences a test.
+temporary directory, so the developer's own configuration never influences a test.
 """
 import dataclasses
 import os
@@ -16,7 +15,9 @@ from afd.cli import parse_args
 from afd.config import CONFIG_KEYS, as_bool, config_path, load_config
 from afd.contracts import TapRequest, UsageError
 
-SCRATCH_ROOT = Path("/fast/scratch/afdlp/cli/option-tests")
+from .scratch import scratch_root
+
+SCRATCH_ROOT = scratch_root("config-tests")
 
 
 class _ConfigTestCase(unittest.TestCase):
@@ -245,7 +246,7 @@ class PrecedenceTests(_ConfigTestCase):
             "AFD_MIN_SILENCE=0.4\n"
             "AFD_PAD=0.2\n"
             "AFD_GAP=3.5\n"
-            "AFD_DOWNMIX=stereo\n"
+            "AFD_SELECT=5.1\n"
             "AFD_BITS=24\n"
             "AFD_BITRATE=192k\n"
             "AFD_FOLD=1\n"
@@ -257,7 +258,7 @@ class PrecedenceTests(_ConfigTestCase):
         self.assertEqual(options.min_silence_s, 0.4)
         self.assertEqual(options.pad_s, 0.2)
         self.assertEqual(options.split_gap_s, 3.5)
-        self.assertEqual(options.downmix, "stereo")
+        self.assertEqual(options.select, "5.1")
         self.assertEqual(options.bits, 24)
         self.assertEqual(options.bitrate, "192k")
         self.assertTrue(options.fold)

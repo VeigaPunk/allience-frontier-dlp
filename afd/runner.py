@@ -9,6 +9,7 @@ import fcntl
 import itertools
 import os
 import re
+import shutil
 import signal
 import subprocess
 import threading
@@ -52,6 +53,13 @@ CODEC_SUFFIXES = {
 _WIDE_SINK_MODES = ("system", "exec")
 
 _CAPTURE_LOCK_NAME = "cli-capture.lock"
+
+# The recorder writes its master as CAF whatever the name says; the name says so too, because
+# an unfinished capture is recovered from this file by hand (`afd trim master-….caf`).
+_MASTER_NAME = "master-%s.caf"
+
+# `afd run` starts its program once the recorder reports progress, or after this long.
+_RECORDER_READY_TIMEOUT_S = 5.0
 
 # Categories Python itself hides from end users by default.
 _DEVELOPER_WARNINGS = (DeprecationWarning, PendingDeprecationWarning, ImportWarning, ResourceWarning)
@@ -361,8 +369,6 @@ def _parent_death_signal(parent_pid: int) -> None:
 
 
 def _start_command(command: Sequence[str], sink_name: str) -> subprocess.Popen:
-    if not sink_name:
-        raise CaptureFailed("exec tap did not provide a capture sink")
     env = os.environ.copy()
     env["PULSE_SINK"] = sink_name
     parent_pid = os.getpid()
@@ -403,6 +409,55 @@ def _stop_command(child: subprocess.Popen) -> None:
         pass
 
 
+class _Command:
+    """The program `afd run` plays into the capture sink.
+
+    It starts only when the recorder reports progress: whatever a program plays before the
+    recorder is attached to the sink is lost. The thread that starts it also waits for it,
+    because Linux sends the parent-death signal when the starting thread ends, not the process.
+    """
+
+    def __init__(self, argv: Sequence[str], sink_name: str, stop: threading.Event) -> None:
+        if not sink_name:
+            raise CaptureFailed("exec tap did not provide a capture sink")
+        self.status: Optional[int] = None
+        self.error: Optional[AfdError] = None
+        self.recording = threading.Event()
+        self._argv = list(argv)
+        self._sink_name = sink_name
+        self._stop = stop
+        self._guard = threading.Lock()
+        self._cancelled = False
+        self._child: Optional[subprocess.Popen] = None
+        self._thread = threading.Thread(target=self._run, name="afd-command", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        self.recording.wait(_RECORDER_READY_TIMEOUT_S)
+        with self._guard:
+            if self._cancelled:
+                return
+            try:
+                self._child = _start_command(self._argv, self._sink_name)
+            except AfdError as exc:
+                self.error = exc
+        if self._child is not None:
+            self.status = self._child.wait()
+        self._stop.set()
+
+    def finish(self) -> None:
+        """Stop the program if it still runs; never let it start after this."""
+        with self._guard:
+            self._cancelled = True
+            child = self._child
+        self.recording.set()
+        if child is not None:
+            _stop_command(child)
+        self._thread.join(timeout=2.0)
+        if child is not None and self.status is None and child.poll() is not None:
+            self.status = child.returncode
+
+
 # --- the capture ----------------------------------------------------------------------------
 
 def run_capture(
@@ -422,8 +477,11 @@ def run_capture(
     from . import post as post_package
     from . import server as server_package
 
-    if command is not None and not command:
-        raise UsageError("run requires a command after --")
+    if command is not None:
+        if not command:
+            raise UsageError("run requires a command after --")
+        if shutil.which(command[0]) is None:
+            raise CaptureFailed("cannot start command %s: not found" % command[0])
     check_requested_output(options.output, options.post.codec, options.post.split)
 
     seen: List[str] = []
@@ -437,10 +495,8 @@ def run_capture(
 
     stop_event = stop if stop is not None else threading.Event()
     tap = None
-    child: Optional[subprocess.Popen] = None
-    watcher: Optional[threading.Thread] = None
-    child_status: List[Optional[int]] = [None]
-    master = runtime_dir() / ("master-%s.flac" % uuid.uuid4().hex)
+    program: Optional[_Command] = None
+    master = runtime_dir() / (_MASTER_NAME % uuid.uuid4().hex)
     result: Optional[CaptureResult] = None
     streams: Tuple[Stream, ...] = ()
     tap_warnings: Tuple[str, ...] = ()
@@ -465,29 +521,24 @@ def run_capture(
                         stop_after_silence_s=options.stop_after_silence_s,
                         silence_threshold_db=options.silence_threshold_db,
                     )
+                    progress = on_progress
                     if command is not None:
-                        child = _start_command(command, tap.sink_name or "")
+                        program = _Command(command, tap.sink_name or "", stop_event)
 
-                        def wait_for_child() -> None:
-                            status = child.wait()
-                            child_status[0] = status
-                            stop_event.set()
+                        def progress(item: Any) -> None:
+                            program.recording.set()
+                            if on_progress is not None:
+                                on_progress(item)
 
-                        watcher = threading.Thread(target=wait_for_child, name="afd-command", daemon=True)
-                        watcher.start()
-                    result = capture_package.record(request, stop_event, on_progress=on_progress)
-                    if child is not None and child_status[0] is None and child.poll() is not None:
-                        child_status[0] = child.returncode
+                    result = capture_package.record(request, stop_event, on_progress=progress)
                     # Read while the tap is still open: closing it moves the streams away.
                     streams = tuple(tap.streams())
                     tap_warnings = tuple(tap.warnings)
                 finally:
                     finishing[0] = True
                     try:
-                        if child is not None:
-                            _stop_command(child)
-                        if watcher is not None:
-                            watcher.join(timeout=2.0)
+                        if program is not None:
+                            program.finish()
                     finally:
                         if tap is not None:
                             restore = tap.close()
@@ -495,6 +546,8 @@ def run_capture(
             raise CaptureAborted("capture aborted; master kept at %s" % master)
 
         # Routing is restored from here on, whatever post-processing does.
+        if program is not None and program.error is not None:
+            raise program.error
         for message in itertools.chain(tap_warnings, result.warnings, restore.warnings):
             note(message)
         select = options.post.select or program_select(options.tap, options.post, result.channels, streams)
@@ -529,7 +582,7 @@ def run_capture(
         source=source,
         master_path=master,
         master_kept=options.keep_master,
-        command_exit_status=child_status[0],
+        command_exit_status=program.status if program is not None else None,
         restore=restore,
         select=select,
         warnings=tuple(seen),

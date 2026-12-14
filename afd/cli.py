@@ -169,6 +169,13 @@ def _post_options(args: argparse.Namespace, config: Mapping[str, str]) -> PostOp
         raise UsageError("unknown codec: %s" % options.codec)
     if options.bits not in (None, 16, 24, 32):
         raise UsageError("--bits must be 16, 24 or 32")
+    # Contradictions are refused here, before anything is captured, not after the recording.
+    if options.fold and options.downmix:
+        raise UsageError("--fold and --downmix are mutually exclusive")
+    if options.split and not options.trim:
+        raise UsageError("--split needs trimming; do not combine it with --no-trim")
+    if options.split_gap_s <= 0:
+        raise UsageError("--gap must be positive")
     return options
 
 

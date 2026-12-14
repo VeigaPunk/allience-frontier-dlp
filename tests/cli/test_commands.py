@@ -6,9 +6,9 @@ The audio packages that are not part of this checkout (``afd.server``,
 return the real contract dataclasses; ``afd.session`` is faked as well so that
 no process, lock file or detached worker can be touched accidentally.
 
-Runtime, configuration and output directories live under
-``/fast/scratch/afdlp/cli/command-tests``; the environment is replaced for each
-test so no host ``AFD_*`` value or user configuration leaks in.
+Runtime, configuration and output directories live in the test scratch directory;
+the environment is replaced for each test so no host ``AFD_*`` value or user
+configuration leaks in.
 """
 from __future__ import annotations
 
@@ -28,7 +28,9 @@ from unittest import mock
 import afd
 from afd import cli, contracts, formats
 
-SCRATCH_ROOT = Path("/fast/scratch/afdlp/cli/command-tests")
+from .scratch import scratch_root
+
+SCRATCH_ROOT = scratch_root("command-tests")
 RATE = 48000
 STEREO = ("FL", "FR")
 STEREO_MAP = ("front-left", "front-right")
@@ -173,6 +175,8 @@ class _Fakes:
         self.capture_requests.append(request)
         if self.record_error is not None:
             raise self.record_error
+        if on_progress is not None:
+            on_progress(contracts.Progress(elapsed_s=1.0, heard_audio=False, silent_for_s=1.0))
         if self.record_wait_for_stop:
             stop.wait(5.0)
         master = Path(request.master_path)
@@ -313,7 +317,7 @@ class JsonOutputTests(_CliCase):
 
         master = Path(payload["master_path"])
         self.assertEqual(master.parent, self.runtime)
-        self.assertEqual(master.suffix, ".flac")
+        self.assertEqual(master.suffix, ".caf")
         self.assertEqual(payload["capture"]["master_path"], str(master))
         self.assertEqual(payload["capture"]["layout"], "stereo")
         self.assertEqual(payload["capture"]["spec"], {"format": "s16le", "rate": RATE, "channels": 2})

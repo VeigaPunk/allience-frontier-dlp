@@ -1,7 +1,7 @@
 """Public behavior of afd.cli.parse_args and the output-path helpers.
 
 These tests are hermetic: every configuration lookup points at a temporary
-XDG_CONFIG_HOME under /fast/scratch, and no audio server or external tool is
+XDG_CONFIG_HOME in the test scratch directory, and no audio server or external tool is
 touched.
 """
 import contextlib
@@ -29,7 +29,9 @@ from afd.contracts import (
 )
 from afd.runner import RunOptions
 
-SCRATCH_ROOT = Path("/fast/scratch/afdlp/cli/option-tests")
+from .scratch import scratch_root
+
+SCRATCH_ROOT = scratch_root("option-tests")
 SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -281,43 +283,6 @@ class CaptureOptionTests(_CliTestCase):
 
 
 class PostOptionTests(_CliTestCase):
-    def test_every_post_flag_converts(self):
-        options = self.parse(
-            "record",
-            "--no-trim",
-            "--threshold",
-            "-35.5",
-            "--min-silence",
-            "0.35",
-            "--pad",
-            "0.125",
-            "--split",
-            "--gap",
-            "1.5",
-            "--codec",
-            "opus",
-            "--bits",
-            "24",
-            "--bitrate",
-            "128k",
-            "--fold",
-            "--downmix",
-            "stereo",
-            "--no-manifest",
-        ).run_options.post
-        self.assertFalse(options.trim)
-        self.assertEqual(options.threshold_db, -35.5)
-        self.assertEqual(options.min_silence_s, 0.35)
-        self.assertEqual(options.pad_s, 0.125)
-        self.assertTrue(options.split)
-        self.assertEqual(options.split_gap_s, 1.5)
-        self.assertEqual(options.codec, "opus")
-        self.assertEqual(options.bits, 24)
-        self.assertEqual(options.bitrate, "128k")
-        self.assertTrue(options.fold)
-        self.assertEqual(options.downmix, "stereo")
-        self.assertFalse(options.manifest)
-
     # One sample per PostOptions field: (command line, configuration value, expected value).
     FIELD_SAMPLES = {
         "trim": (["--no-trim"], "1", False),
@@ -378,6 +343,18 @@ class PostOptionTests(_CliTestCase):
             with self.subTest(argv=argv):
                 with self.assertRaises(UsageError):
                     self.parse("record", *argv)
+
+    def test_contradictory_post_options_are_refused_before_a_capture(self):
+        cases = (
+            ("--fold", "--downmix", "stereo"),
+            ("--split", "--no-trim"),
+            ("--gap", "0"),
+        )
+        for argv in cases:
+            for command in (("record",), ("trim", "master.caf")):
+                with self.subTest(argv=argv, command=command[0]):
+                    with self.assertRaises(UsageError):
+                        self.parse(*(command + argv))
 
     def test_trim_command_accepts_post_options_and_output(self):
         args = self.parse(
