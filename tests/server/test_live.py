@@ -55,6 +55,18 @@ TONES: Dict[str, Tuple[int, ...]] = {
     "7.1": (300, 500, 700, 900, 1100, 1300, 1500, 1700),  # FL FR FC LFE BL BR SL SR
 }
 FOLLOW_TONES = (400, 600)
+# One tone per position, wherever a program puts that position in its own channel order.
+CHANNEL_TONES: Dict[str, int] = {
+    "FL": 300, "FR": 500, "FC": 700, "LFE": 900, "BL": 1100, "BR": 1300,
+    "SL": 1500, "SR": 1700, "FLC": 1900, "FRC": 2100,
+}
+# Programs played one after another into a single capture sink of unknown-program shape.
+PROGRAMS = ("stereo", "5.1", "5.1(side)", "quad", "7.1")
+UPMIX_ENV = {"PULSE_PROP": "channelmix.upmix=true channelmix.upmix-method=psd"}
+
+
+def _program_tones(layout: str) -> Tuple[int, ...]:
+    return tuple(CHANNEL_TONES[name] for name in formats.layout_channels(layout))
 
 _ENV_KEYS = ("AFD_SINK_NAME", "AFD_RUNTIME_DIR")
 _OWNER_CODE = r'''
@@ -458,24 +470,32 @@ class LiveServerTests(unittest.TestCase):
 
     # --------------------------------------------------------------- players
 
-    def _start_player(self, suffix: str, tones: Sequence[int]) -> subprocess.Popen:
+    def _start_player(self, suffix: str, tones: Sequence[int],
+                      layout: Optional[str] = None, device: Optional[str] = None,
+                      rate: int = RATE,
+                      env: Optional[Dict[str, str]] = None) -> subprocess.Popen:
+        """Play one tone per channel into a null sink of this test (default: its speakers)."""
         media = self.media_prefix + suffix
-        self.assertEqual(len(tones), len(self._channels))
+        layout = layout or self._layout
+        self.assertEqual(len(tones), len(formats.layout_channels(layout)))
         expression = "|".join("%.4f*sin(2*PI*%d*t)" % (AMPLITUDE, frequency)
                               for frequency in tones)
         source = "aevalsrc=%s:s=%d:c=%s:d=%.1f" % (
-            expression, RATE, self._layout, PLAYER_SECONDS)
+            expression, rate, layout, PLAYER_SECONDS)
         command = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-re",
                    "-f", "lavfi", "-i", source,
-                   "-channel_layout", self._layout, "-ar", str(RATE),
+                   "-channel_layout", layout, "-ar", str(rate),
                    "-c:a", "pcm_s16le",
-                   "-f", "pulse", "-device", self.speakers,
+                   "-f", "pulse", "-device", device or self.speakers,
                    "-stream_name", media, "-y", "-"]
+        environment = dict(os.environ)
+        environment.update(env or {})
         log_path = self.scratch / ("player_%s.log" % suffix)
         log = open(str(log_path), "wb")
         try:
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.DEVNULL, stderr=log)
+                                       stdout=subprocess.DEVNULL, stderr=log,
+                                       env=environment)
         except Exception:
             log.close()
             raise
@@ -835,6 +855,218 @@ class LiveServerTests(unittest.TestCase):
             "repair restored no stream: player is on %s; sinks: %s; streams: %s"
             % (self._stream_sink_name(media), self._sink_summary(), self._stream_summary()))
         self.assertGreaterEqual(report.modules_unloaded, 1)
+        self._assert_environment_restored(player)
+
+    # ------------------------------------------- programs of unknown shape
+
+    def _open_exec_tap(self, layout: Optional[str] = None) -> Any:
+        """A capture sink for programs that start later. Only this test plays into it."""
+        tap = self.server.open_tap(contracts.TapRequest(
+            mode="exec", sink=self.speakers, layout=layout, listen=True))
+        self.addCleanup(self._safe_close_tap, tap)
+        self.assertEqual(tap.sink_name, self.capture_sink)
+        self.assertEqual(self._default_sink(), self.baseline_default)
+        return tap
+
+    def _end_player(self, player: subprocess.Popen) -> None:
+        """Stop a player while the tap is open: close() must find no stream to re-home."""
+        media = self._stream_names[player.pid]
+        player.terminate()
+        player.wait(timeout=5.0)
+        self._wait_for("stream %r to end" % media,
+                       lambda: self._stream_by_media(media) is None)
+
+    def _wait_reported(self, tap: Any, player: subprocess.Popen) -> None:
+        media = self._stream_names[player.pid]
+        self._wait_for("tap to report %r" % media,
+                       lambda: media in [stream.media_name for stream in tap.streams()])
+
+    def _assert_program_alone(self, samples: Sequence[float], sink: Sequence[str],
+                              program: Sequence[str]) -> None:
+        """Each program channel on its own position; every other sink channel all zeros."""
+        count = len(sink)
+        frames = self._frames(WINDOW_SECONDS)
+        start = _best_window(samples, count, frames)
+        for index, name in enumerate(sink):
+            if name not in program:
+                self.assertFalse(
+                    any(samples[index::count]),
+                    "channel %s must be digital silence for a %s program"
+                    % (name, formats.layout_name(program)))
+                continue
+            amplitudes = {frequency: _tone_amplitude(samples, count, index, start,
+                                                    frames, frequency)
+                          for frequency in CHANNEL_TONES.values()}
+            own = amplitudes[CHANNEL_TONES[name]]
+            self.assertGreater(own, AMPLITUDE * 0.9,
+                               "channel %s lost its tone: %r" % (name, amplitudes))
+            self.assertLess(own, AMPLITUDE * 1.1,
+                            "channel %s is not at unity gain: %r" % (name, amplitudes))
+            for frequency, amplitude in amplitudes.items():
+                if frequency == CHANNEL_TONES[name]:
+                    continue
+                level = 20.0 * math.log10(max(amplitude / own, 1e-12))
+                self.assertLess(level, -60.0, "crosstalk: channel %s carries %d Hz at %.1f dB"
+                                % (name, frequency, level))
+
+    def _assert_exec_tap_gone(self) -> None:
+        self._wait_for("afd modules to unload",
+                       lambda: not self._modules_mentioning(self.capture_sink))
+        self.assertEqual(self._default_sink(), self.baseline_default)
+        self.assertEqual(self.server.state(), "inactive")
+
+    def _node_upmix(self, media: str) -> Optional[bool]:
+        item = self._stream_by_media(media)
+        self.assertIsNotNone(item, "stream %r is gone" % media)
+        node = str(item["properties"]["object.id"])
+        dumped = json.loads(_text(_run([contracts.tool("pw-dump"), node]).stdout))
+        for entry in dumped[0]["info"]["params"]["Props"]:
+            flat = entry.get("params") or []
+            values = dict(zip(flat[0::2], flat[1::2]))
+            if "channelmix.upmix" in values:
+                return bool(values["channelmix.upmix"])
+        return None
+
+    def _require_pipewire_tools(self) -> None:
+        info = _text(_run([self.pactl, "info"]).stdout)
+        if "PipeWire" not in info:
+            self.skipTest("stream upmixing is a PipeWire feature")
+        for name in ("pw-dump", "pw-cli"):
+            if shutil.which(contracts.tool(name)) is None:
+                self.skipTest("%s is not installed" % name)
+
+    def _rear_level(self, source: str) -> float:
+        """Loudest sample on the rear and side channels of a 7.1 source."""
+        channels = formats.layout_channels("7.1")
+        heard = self._capture(source, len(channels), formats.ff_to_pulse_map(channels),
+                              self._frames(CAPTURE_SECONDS), "rear_%d" % time.monotonic_ns())
+        return max(abs(value) for index in (4, 5, 6, 7)
+                   for value in heard[index::len(channels)])
+
+    def test_five_programs_into_one_7_1_sink_stay_on_their_own_channels(self) -> None:
+        self._prepare("7.1")
+        tap = self._open_exec_tap()
+        self.assertEqual(tuple(tap.channels), formats.layout_channels("7.1"))
+        self.assertEqual((tap.spec.rate, tap.spec.channels), (RATE, 8))
+        expected = []
+        for number, layout in enumerate(PROGRAMS):
+            program = formats.layout_channels(layout)
+            player = self._start_player("program%d" % number, _program_tones(layout),
+                                        layout=layout, device=tap.sink_name)
+            self._wait_stream_on(player, tap.sink_name)
+            samples = self._capture_monitor(tap, CAPTURE_SECONDS, "program%d" % number)
+            with self.subTest(program=layout):
+                self._assert_program_alone(samples, tap.channels, program)
+            self._wait_reported(tap, player)
+            self._end_player(player)
+            expected.append((self._stream_names[player.pid], program))
+
+        # Every program has ended; the caller still learns what each one really had.
+        reported = [(stream.media_name, tuple(stream.channels)) for stream in tap.streams()]
+        self.assertEqual(reported, expected)
+        self.assertEqual(tap.warnings, ())
+        tap.close()
+        self.assertEqual(
+            [(stream.media_name, tuple(stream.channels)) for stream in tap.streams()],
+            expected)
+        self._assert_exec_tap_gone()
+
+    def test_program_wider_than_the_sink_is_mixed_by_the_server_and_reported(self) -> None:
+        self._prepare("7.1")
+        tap = self._open_exec_tap()
+        player = self._start_player("wide", _program_tones("7.1(wide)"),
+                                    layout="7.1(wide)", device=tap.sink_name)
+        self._wait_stream_on(player, tap.sink_name)
+        self._wait_reported(tap, player)
+        samples = self._capture_monitor(tap, CAPTURE_SECONDS, "wide")
+        frames = self._frames(WINDOW_SECONDS)
+        start = _best_window(samples, 8, frames)
+        # FLC has no position on a 7.1 sink: PipeWire folds it into FL instead of dropping it.
+        folded = _tone_amplitude(samples, 8, 0, start, frames, CHANNEL_TONES["FLC"])
+        self.assertGreater(folded, AMPLITUDE / 2.0)
+        named = [message for message in tap.warnings
+                 if self._stream_names[player.pid] in message or "FLC, FRC" in message]
+        self.assertEqual(len(named), 1, tap.warnings)
+        self.assertIn("FLC, FRC", named[0])
+        self.assertIn("--layout '7.1(wide)'", named[0])
+        self._end_player(player)
+        tap.close()
+        self._assert_exec_tap_gone()
+
+    def test_stream_born_upmixing_on_the_wide_sink_is_switched_off(self) -> None:
+        self._require_pipewire_tools()
+        self._prepare("7.1")
+        tap = self._open_exec_tap()
+        player = self._start_player("upmix", _program_tones("stereo"), layout="stereo",
+                                    device=tap.sink_name, env=UPMIX_ENV)
+        media = self._stream_names[player.pid]
+        self._wait_stream_on(player, tap.sink_name)
+        self._wait_reported(tap, player)
+        self._wait_for("the upmix warning",
+                       lambda: [m for m in tap.warnings if "first moments" in m])
+        self.assertIs(self._node_upmix(media), False)
+        samples = self._capture_monitor(tap, CAPTURE_SECONDS, "upmix")
+        self._assert_program_alone(samples, tap.channels, formats.layout_channels("stereo"))
+
+        # Keep the stream across close() on this test's own sink: its setting must return.
+        item = self._stream_by_media(media)
+        moved = _run([self.pactl, "move-sink-input", str(item["index"]), self.speakers])
+        self.assertEqual(moved.returncode, 0, _text(moved.stderr))
+        self._wait_stream_on(player, self.speakers)
+        tap.close()
+        self._assert_exec_tap_gone()
+        self.assertIs(self._node_upmix(media), True)
+        self.assertGreater(self._rear_level(self.speakers + ".monitor"), 0.01)
+
+    def test_upmixing_stream_is_isolated_unmixed_into_a_wider_layout(self) -> None:
+        self._require_pipewire_tools()
+        self._prepare("7.1")
+        player = self._start_player("widen", _program_tones("stereo"), layout="stereo",
+                                    env=UPMIX_ENV)
+        media = self._stream_names[player.pid]
+        self._wait_stream_on(player, self.speakers)
+        # The premise: on a 7.1 sink this stream really is widened by PipeWire.
+        self.assertGreater(self._rear_level(self.speakers + ".monitor"), 0.01)
+
+        tap = self.server.open_tap(contracts.TapRequest(
+            mode="isolate", sink=self.speakers, selectors=(re.escape(self.media_prefix),),
+            layout="7.1", listen=False, follow=False))
+        self.addCleanup(self._safe_close_tap, tap)
+        self._wait_stream_on(player, tap.sink_name)
+        samples = self._capture_monitor(tap, CAPTURE_SECONDS, "widen")
+        self._assert_program_alone(samples, tap.channels, formats.layout_channels("stereo"))
+        self.assertEqual(tap.warnings, ())
+
+        tap.close()
+        self._assert_environment_restored(player)
+        self.assertIs(self._node_upmix(media), True)
+        self.assertGreater(self._rear_level(self.speakers + ".monitor"), 0.01)
+
+    def test_off_rate_program_is_captured_at_the_rate_the_graph_carries(self) -> None:
+        settings = _run([contracts.tool("pw-metadata"), "-n", "settings", "0"]) \
+            if shutil.which(contracts.tool("pw-metadata")) else None
+        if settings is None or settings.returncode != 0:
+            self.skipTest("the graph rates are only readable through pw-metadata")
+        text = _text(settings.stdout)
+        allowed = re.search(r"key:'clock.allowed-rates' value:'([^']*)'", text)
+        default = re.search(r"key:'clock.rate' value:'(\d+)'", text)
+        self.assertIsNotNone(allowed)
+        self.assertIsNotNone(default)
+        self._prepare("stereo")
+        player = self._start_player("offrate", self._tones, rate=44100)
+        self._wait_stream_on(player, self.speakers)
+        tap = self._open_tap((re.escape(self.media_prefix),), follow=False)
+        self._wait_stream_on(player, tap.sink_name)
+        resampled = [message for message in tap.warnings if "44100 Hz" in message]
+        if "44100" in re.findall(r"\d+", allowed.group(1)):
+            self.assertEqual(tap.spec.rate, 44100)
+            self.assertEqual(resampled, [])
+        else:
+            # The graph cannot run at 44.1 kHz: asking the monitor for 44.1 kHz would
+            # resample the already resampled program a second time.
+            self.assertEqual(tap.spec.rate, int(default.group(1)))
+            self.assertEqual(len(resampled), 1, tap.warnings)
+        tap.close()
         self._assert_environment_restored(player)
 
     def test_listing_matching_and_missing_sink(self) -> None:

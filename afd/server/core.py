@@ -433,10 +433,10 @@ class TapHandle:
             if not self._upmix_unknown:
                 self._upmix_unknown = True
                 self._warn([
-                    "cannot read the PipeWire upmix setting of %s (pw-dump unavailable): if "
-                    "upmixing is configured (channelmix.upmix-method), streams narrower than "
-                    "the capture sink are recorded with synthesized channels. Install "
-                    "PipeWire's command-line tools or capture with --layout %s" % (label, own)
+                    "pw-dump could not read the PipeWire upmix setting of %s: if upmixing is "
+                    "configured (channelmix.upmix-method), streams narrower than the capture "
+                    "sink are recorded with synthesized channels. Install PipeWire's "
+                    "command-line tools or capture with --layout %s" % (label, own)
                 ])
             return
         if not settings.synthesizes:
@@ -733,6 +733,8 @@ def _restore(client: PulseClient, journal: Journal) -> RestoreReport:
     report = RestoreReport(len(restored_indices), unloaded, default_restored, tuple(warnings))
     if not restore_failed and not _our_modules(client, capture_name, journal):
         journal.discard()
+    else:
+        journal.save()
     return report
 
 
@@ -834,6 +836,7 @@ def open_tap(request: TapRequest) -> TapHandle:
             ff_to_pulse_map(layout_channels(request.layout)) if request.layout is not None else None
         )
         notes: List[str] = []
+        remixed_by_server = False
         matched: List[Stream] = []
         chosen: Optional[Stream] = None
         if request.mode == "isolate":
@@ -857,12 +860,7 @@ def open_tap(request: TapRequest) -> TapHandle:
                 pulse_map = ff_to_pulse_map(layout_channels(_WIDE_LAYOUT))
             else:
                 pulse_map = reference.channel_map if request.mode == "system" else _STEREO_MAP
-                notes.append(
-                    "PulseAudio remixes every stream to its sink's channels and has no switch "
-                    "for that: the capture sink is %s, and a program with another layout is "
-                    "folded or widened to it. Pass --layout to capture surround unmixed"
-                    % _layout_text(_shape(1, pulse_map).channels, pulse_map)
-                )
+                remixed_by_server = True
             natural_rate = reference.spec.rate
             to_capture = [
                 stream for stream in (client.streams() if request.mode == "system" else ())
@@ -875,6 +873,13 @@ def open_tap(request: TapRequest) -> TapHandle:
                 % (request.rate, graph.default, request.rate)
             )
         shape = _shape(request.rate or _carried_rate(natural_rate, graph), pulse_map)
+        if remixed_by_server:
+            notes.append(
+                "PulseAudio remixes every stream to its sink's channels and has no switch for "
+                "that: the capture sink is %s, and a program with another layout is folded or "
+                "widened to it. Pass --layout to capture surround unmixed"
+                % _layout_text(shape.channels, shape.channel_map)
+            )
 
         if not on_pipewire:
             native = chosen.spec.format if chosen is not None else reference.spec.format

@@ -71,7 +71,8 @@ class PulseClient:
         return parse_sinks_text(self.run(("list", "sinks")), default)
 
     def streams(self) -> Tuple[Stream, ...]:
-        self.info()
+        if self.json_supported is None:
+            self.info()
         if self.json_supported:
             found = parse_streams_json(self.run(("-f", "json", "list", "sink-inputs")))
         else:
