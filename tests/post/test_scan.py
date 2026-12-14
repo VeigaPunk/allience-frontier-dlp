@@ -1,7 +1,8 @@
 """Focused tests for afd.post.scan against real ffmpeg lavfi sources.
 
-Every fixture is generated on the fly under /fast/scratch/afdlp/post/scan;
-nothing is stored in the repository and no test reads implementation text.
+Every fixture is generated on the fly under the test scratch directory (see
+``tests/scratch.py``), nothing is stored in the repository and no test reads
+implementation text.
 """
 from __future__ import annotations
 
@@ -16,8 +17,9 @@ from unittest import mock
 import afd.post.scan as scan_module
 from afd.contracts import CaptureFailed, MissingDependency, UsageError
 from afd.post.scan import probe, scan
+from tests.scratch import scratch_root
 
-SCRATCH = Path("/fast/scratch/afdlp/post/scan")
+SCRATCH = scratch_root("post-scan")
 FFMPEG = shutil.which("ffmpeg")
 FFPROBE = shutil.which("ffprobe")
 HAVE_TOOLS = bool(FFMPEG and FFPROBE)
@@ -75,7 +77,6 @@ class ScanArgumentTests(unittest.TestCase):
 class ScanTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        SCRATCH.mkdir(parents=True, exist_ok=True)
         cls.root = Path(tempfile.mkdtemp(prefix="scan-", dir=str(SCRATCH)))
 
     @classmethod

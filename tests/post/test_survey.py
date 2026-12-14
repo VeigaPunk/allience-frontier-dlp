@@ -4,7 +4,8 @@ The survey decides from whole blocks where it has to look at single samples.
 These tests pin what that shortcut must never change: every boundary equals
 the one a plain sample-by-sample reading of the definition gives, and the
 amount of Python work per sample stays negligible however long the file is.
-Signals are synthesized with ffmpeg lavfi under /fast/scratch/afdlp/post/scan.
+Signals are synthesized with ffmpeg lavfi under the test scratch directory (see
+``tests/scratch.py``).
 """
 from __future__ import annotations
 
@@ -20,8 +21,9 @@ from unittest import mock
 
 import afd.post.scan as scan_module
 from afd.post.scan import scan, survey
+from tests.scratch import scratch_root
 
-SCRATCH = Path("/fast/scratch/afdlp/post/scan")
+SCRATCH = scratch_root("post-scan")
 FFMPEG = shutil.which("ffmpeg")
 FFPROBE = shutil.which("ffprobe")
 HAVE_TOOLS = bool(FFMPEG and FFPROBE)
@@ -151,7 +153,6 @@ def _count_package_lines(function):
 class SurveyTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        SCRATCH.mkdir(parents=True, exist_ok=True)
         cls.root = Path(tempfile.mkdtemp(prefix="survey-", dir=str(SCRATCH)))
 
     @classmethod

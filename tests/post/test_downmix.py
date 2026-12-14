@@ -11,15 +11,15 @@ from pathlib import Path
 
 from afd import contracts
 from afd.post import process
+from tests.scratch import scratch_root
 
-SCRATCH = Path("/fast/scratch/afdlp/post/downmix-tests")
+SCRATCH = scratch_root("post-downmix-tests")
 HAVE_TOOLS = shutil.which(contracts.tool("ffmpeg")) and shutil.which(contracts.tool("ffprobe"))
 
 
 @unittest.skipUnless(HAVE_TOOLS, "ffmpeg and ffprobe are required")
 class DownmixTests(unittest.TestCase):
     def setUp(self):
-        SCRATCH.mkdir(parents=True, exist_ok=True)
         self.work = Path(tempfile.mkdtemp(prefix="downmix-", dir=str(SCRATCH)))
 
     def tearDown(self):
