@@ -1,7 +1,6 @@
 """Discovery of the installed recorder tools and of what each of them can capture."""
 from __future__ import annotations
 
-import ctypes
 import re
 import shutil
 import subprocess
@@ -11,6 +10,11 @@ from typing import Dict, Mapping, Optional, Sequence, Tuple
 
 from afd.contracts import MissingDependency, Toolchain, tool
 from afd.formats import ff_to_pulse_map, ffmpeg_pulse_is_faithful
+
+try:
+    import ctypes
+except ImportError:                    # a Python built without libffi
+    ctypes = None                      # type: ignore[assignment]
 
 BACKENDS = ("ffmpeg-pulse", "parec", "pw-record")
 _PA_CHANNEL_MAP_WAVEEX = 3
@@ -103,23 +107,26 @@ def inspect() -> Inspection:
     )
 
 
-class _ChannelMap(ctypes.Structure):
-    _fields_ = [("channels", ctypes.c_uint8), ("map", ctypes.c_int * _PA_CHANNELS_MAX)]
-
-
 @lru_cache(maxsize=None)
-def _libpulse() -> Optional[ctypes.CDLL]:
+def _libpulse():
+    """(libpulse, its pa_channel_map structure), or None when it cannot be loaded."""
+    if ctypes is None:
+        return None
+
+    class ChannelMap(ctypes.Structure):
+        _fields_ = [("channels", ctypes.c_uint8), ("map", ctypes.c_int * _PA_CHANNELS_MAX)]
+
     try:
         library = ctypes.CDLL("libpulse.so.0")
         library.pa_channel_map_init_extend.restype = ctypes.c_void_p
         library.pa_channel_map_init_extend.argtypes = (
-            ctypes.POINTER(_ChannelMap), ctypes.c_uint, ctypes.c_int,
+            ctypes.POINTER(ChannelMap), ctypes.c_uint, ctypes.c_int,
         )
         library.pa_channel_position_to_string.restype = ctypes.c_char_p
         library.pa_channel_position_to_string.argtypes = (ctypes.c_int,)
     except (OSError, AttributeError):
         return None
-    return library
+    return library, ChannelMap
 
 
 def pulse_default_map(count: int) -> Optional[Tuple[str, ...]]:
@@ -130,10 +137,11 @@ def pulse_default_map(count: int) -> Optional[Tuple[str, ...]]:
     positions in older ones), so it is asked rather than assumed. None when libpulse cannot
     be loaded.
     """
-    library = _libpulse()
-    if library is None or not 0 < count <= _PA_CHANNELS_MAX:
+    loaded = _libpulse()
+    if loaded is None or not 0 < count <= _PA_CHANNELS_MAX:
         return None
-    channel_map = _ChannelMap()
+    library, channel_map_type = loaded
+    channel_map = channel_map_type()
     if not library.pa_channel_map_init_extend(
         ctypes.byref(channel_map), count, _PA_CHANNEL_MAP_WAVEEX
     ):

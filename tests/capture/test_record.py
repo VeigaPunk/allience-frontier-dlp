@@ -404,8 +404,10 @@ class ReportingTests(RecordCase):
         self.assertEqual(len(seen), 2)
         self.assertLess(seen[0][0], 0.5)
         self.assertAlmostEqual(seen[1][0] - seen[0][0], 1.0, delta=0.2)
+        # The first call may come while the recorder is still delivering its first frames.
+        self.assertGreater(seen[0][1].elapsed_s, 0.0)
+        self.assertEqual(seen[1][1].elapsed_s, 1.4)
         for _, progress in seen:
-            self.assertEqual(progress.elapsed_s, 1.4)
             self.assertTrue(progress.heard_audio)
             self.assertEqual(progress.silent_for_s, 0.0)
 

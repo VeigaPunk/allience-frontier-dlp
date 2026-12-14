@@ -1,7 +1,6 @@
 """Blocking recorder lifecycle: start, metering, stop policy and child teardown."""
 from __future__ import annotations
 
-import ctypes
 import fcntl
 import math
 import os
@@ -29,6 +28,11 @@ from afd.formats import SAMPLE_FORMATS, ff_to_pulse_map, layout_name
 from . import _caf, _toolchain
 from ._command import CommandPlan, build_plan
 from ._toolchain import BACKENDS, Inspection
+
+try:
+    import ctypes
+except ImportError:                    # a Python built without libffi
+    ctypes = None                      # type: ignore[assignment]
 
 _FRAME = re.compile(r"^frame:\d+\s+pts:(-?\d+)\s")
 _PEAK = re.compile(r"^lavfi\.astats\.Overall\.Peak_level=(\S+)$")
@@ -263,9 +267,11 @@ def _source_state(source: str, pactl: Optional[str]) -> str:
 def _die_with_parent() -> Optional[Callable[[], None]]:
     """A pre-exec hook that makes a child receive SIGTERM when this process dies.
 
-    The children would otherwise outlive a killed afd and keep recording. Both ffmpeg and the
-    producers finish cleanly on SIGTERM, so even then the master is closed properly.
+    The children would otherwise outlive a killed afd and keep recording. ffmpeg and the
+    producers finish on SIGTERM, and the master left behind stays readable.
     """
+    if ctypes is None:
+        return None
     try:
         prctl = ctypes.CDLL(None).prctl
     except (OSError, AttributeError):

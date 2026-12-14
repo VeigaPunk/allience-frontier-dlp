@@ -105,6 +105,11 @@ def assert_tones(case: unittest.TestCase, levels: List[List[float]], channels: i
     return worst
 
 
+def report(line: str) -> None:
+    """Put a measured value into the run log."""
+    print(line, file=sys.stderr, flush=True)
+
+
 def report_crosstalk(layout: str, backend: str, worst: float) -> None:
     print(
         "crosstalk layout=%-8s backend=%-12s worst=%7.1f dB" % (layout, backend, worst),
@@ -383,6 +388,8 @@ class LongCaptureTests(live.LiveCase):
                         result = call.result
                         self.assertEqual(result.stop_reason, "duration")
                         frames, _ = decoded_frames(self, result.master_path, 2)
+                        report("sixty seconds backend=%-12s frames=%d (expected %d) wall=%.2f s"
+                               % (backend, frames, 60 * sink.rate, call.elapsed))
                         self.assertLessEqual(abs(frames - 60 * sink.rate), 4800)
                         self.assertLessEqual(abs(result.duration_s - 60.0), 0.1)
                         self.assertEqual(result.warnings, ())
@@ -529,6 +536,8 @@ class StopTests(live.LiveCase):
                     last = last_audible_frame(samples_from(data), channels)
                     self.assertIsNotNone(last, "capture holds no audible program")
                     trailing = (frames - 1 - last) / float(sink.rate)
+                    report("silence stop backend=%-12s asked=1.50 s recorded after the program=%.2f s"
+                           % (backend, trailing))
                     self.assertGreaterEqual(trailing, 1.4)
                     self.assertLessEqual(trailing, 2.5)
                     self.assertGreaterEqual(result.duration_s, 3.3)
@@ -567,6 +576,7 @@ class StopTests(live.LiveCase):
                         stop.set()
                         self.assertTrue(call.finish(5.0), "record did not return after the stop event")
                         delay = call.finished - signalled_at
+                        report("stop event backend=%-12s returned after %.2f s" % (backend, delay))
                         self.assertLess(delay, 1.5, "stop event took %.2f s" % delay)
                         self.assertIsNone(call.error, "record raised %r" % (call.error,))
                         result = call.result
@@ -595,6 +605,8 @@ class StopTests(live.LiveCase):
                         unloaded_at = time.monotonic()
                         sink.unload()
                         self.assertTrue(call.finish(3.0), "record did not notice the removed source")
+                        report("source gone backend=%-12s noticed after %.2f s"
+                               % (backend, call.finished - unloaded_at))
                         self.assertLess(call.finished - unloaded_at, 3.0)
                         self.assertIsNone(call.error, "record raised %r" % (call.error,))
                         result = call.result
