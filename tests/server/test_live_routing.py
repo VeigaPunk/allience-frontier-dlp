@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import unittest
@@ -59,7 +61,8 @@ class OriginRaceTests(unittest.TestCase):
             raise AssertionError("the private graph's default sink is %r" % default)
 
     def setUp(self) -> None:
-        self.runtime = scratch_root("server-live") / ("route-%s-%s" % (self.uid, self.id()[-12:]))
+        self.runtime = tempfile.mkdtemp(prefix="route-", dir=str(scratch_root("server-live")))
+        self.addCleanup(shutil.rmtree, self.runtime, True)
         patcher = mock.patch.dict(os.environ, {
             "AFD_SINK_NAME": "afd_t_server_route_cap_" + self.uid,
             "AFD_RUNTIME_DIR": str(self.runtime),
