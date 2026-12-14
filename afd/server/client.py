@@ -1,6 +1,9 @@
 """Small, synchronous pactl client shared by discovery and routing."""
 from __future__ import annotations
 
+import ctypes
+import os
+import signal
 import subprocess
 from dataclasses import replace
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -14,6 +17,23 @@ from afd.server.parsers import (
     parse_streams_json,
     parse_streams_text,
 )
+
+
+_PR_SET_PDEATHSIG = 1
+try:
+    _LIBC: Optional[ctypes.CDLL] = ctypes.CDLL(None)
+except OSError:
+    _LIBC = None
+
+
+def _end_with_spawning_thread() -> None:
+    """Runs in the child before exec: have the kernel end it when its spawner is gone.
+
+    pactl ignores SIGPIPE, so a subscriber whose reader was killed would otherwise run for
+    ever. The signal follows the thread that spawned the child, not the whole process.
+    """
+    if _LIBC is not None:
+        _LIBC.prctl(_PR_SET_PDEATHSIG, signal.SIGTERM)
 
 
 class PulseClient:
@@ -116,6 +136,10 @@ class PulseClient:
         return result
 
     def subscribe(self) -> subprocess.Popen:
+        """Start `pactl subscribe`; end it with `end_subscription`.
+
+        Call it from the thread that reads the events: the subscriber ends with that thread.
+        """
         try:
             return subprocess.Popen(
                 [self.command, "subscribe"],
@@ -126,8 +150,30 @@ class PulseClient:
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
+                # Its own process group: $AFD_PACTL may be a wrapper script whose child
+                # would otherwise outlive it and keep the pipe open.
+                start_new_session=True,
+                preexec_fn=_end_with_spawning_thread,
             )
         except FileNotFoundError:
             raise MissingDependency(
                 "pactl was not found; install PulseAudio or PipeWire's pulse compatibility tools"
             )
+
+    @staticmethod
+    def end_subscription(process: subprocess.Popen) -> None:
+        for signum in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(process.pid, signum)
+            except (ProcessLookupError, PermissionError):
+                break
+            try:
+                process.wait(timeout=2.0)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        if process.stdout is not None:
+            process.stdout.close()

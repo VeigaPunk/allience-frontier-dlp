@@ -457,12 +457,45 @@ class ServerLifecycleCase(unittest.TestCase):
         self.add_stream(30, CAPTURE_SINK, channel_map=SURROUND_5_1, app_name="Gamma")
         self.wait_for_stream(tap, 30)
         self.update_state(lambda state: state["sink_inputs"].remove(ms.find_stream(state, 30)))
-        # A second program starts and close() comes before its event was handled.
+        tap.close()
+        self.assertEqual([(stream.index, stream.channels) for stream in tap.streams()],
+                         [(30, formats.LAYOUTS["5.1"])])
+
+    def test_close_reports_a_stream_whose_event_never_arrived(self) -> None:
+        with mock.patch.dict(os.environ, {"AFD_MOCK_SUBSCRIBE_SILENT": "1"}):
+            tap = self.open_tap(TapRequest(mode="exec", sink="speakers", listen=False))
+        time.sleep(0.6)   # past the one scan that follows the subscription's start
         self.add_stream(31, CAPTURE_SINK, channel_map=STEREO, app_name="Delta")
         tap.close()
         self.assertEqual([(stream.index, stream.channels) for stream in tap.streams()],
-                         [(30, formats.LAYOUTS["5.1"]), (31, ("FL", "FR"))])
+                         [(31, ("FL", "FR"))])
         self.assertEqual(self.snapshot()["streams"][31]["sink"], "speakers")
+
+    def test_close_restores_even_when_the_last_stream_listing_fails(self) -> None:
+        before = self.snapshot()
+        tap = self.open_tap(TapRequest(mode="system", sink="speakers"))
+        with mock.patch.object(type(tap), "_admit", side_effect=RuntimeError("listing broke")):
+            tap.close()
+        self.assert_restored(before, self.snapshot())
+        self.assertEqual(server.state(), "inactive")
+
+    def test_close_returns_when_pactl_is_a_wrapper_that_leaves_a_child_behind(self) -> None:
+        wrapper = self.tmp / "pactl-wrapper"
+        wrapper.write_text('#!/bin/sh\n"%s" "$@"\n' % PACTL, encoding="utf-8")
+        wrapper.chmod(0o755)
+        marker = self.tmp / "subscribe.pid"
+        with mock.patch.dict(os.environ, {"AFD_PACTL": str(wrapper),
+                                          "AFD_MOCK_SUBSCRIBE_MARKER": str(marker)}):
+            tap = self.open_tap(TapRequest(mode="exec", sink="speakers", listen=False))
+            self.wait_until("the subscription to start", marker.exists)
+            started = time.monotonic()
+            tap.close()
+        self.assertLess(time.monotonic() - started, 8.0)
+        self.assertNotIn(CAPTURE_SINK, self.snapshot()["sinks"])
+        # The real subscriber behind the wrapper is gone too, not left holding the pipe.
+        subscriber = int(marker.read_text(encoding="utf-8"))
+        self.wait_until("the subscriber to exit",
+                        lambda: not os.path.exists("/proc/%d" % subscriber))
 
     def test_stream_that_ends_while_the_tap_opens_does_not_abort_the_capture(self) -> None:
         with mock.patch.dict(os.environ, {"AFD_MOCK_ENDS_BEFORE_MOVE": "20"}):
@@ -474,6 +507,16 @@ class ServerLifecycleCase(unittest.TestCase):
         self.assertEqual(after["streams"][21]["sink"], "headphones")
         self.assertEqual(after["default_sink"], "speakers")
         self.assertNotIn(CAPTURE_SINK, after["sinks"])
+
+    def test_a_move_the_server_silently_undid_is_made_again(self) -> None:
+        before = self.snapshot()
+        with mock.patch.dict(os.environ, {"AFD_MOCK_LOSES_FIRST_MOVE": "20"}):
+            tap = self.open_tap(TapRequest(
+                mode="isolate", selectors=("alpha",), sink="speakers", follow=False))
+        self.assertEqual(self.snapshot()["streams"][20]["sink"], CAPTURE_SINK)
+        self.assertEqual(tap.warnings, ())
+        tap.close()
+        self.assert_restored(before, self.snapshot())
 
     def test_monitor_reports_the_streams_of_the_monitored_sink_only(self) -> None:
         before = self.snapshot()
@@ -519,16 +562,28 @@ class ServerLifecycleCase(unittest.TestCase):
     # --- upmix ------------------------------------------------------------------------------
 
     def make_alpha_upmix(self) -> None:
-        self.update_state(
-            lambda state: ms.find_stream(state, 20)["channelmix"].update(UPMIX_PSD))
+        def configure(state):
+            stream = ms.find_stream(state, 20)
+            stream["channelmix"].update(UPMIX_PSD)
+            stream["properties"].update(UPMIX_PSD)
+
+        self.update_state(configure)
 
     def test_upmixing_stream_is_switched_off_before_the_move_and_back_on_close(self) -> None:
         self.make_alpha_upmix()
         before = self.snapshot()
-        tap = self.open_tap(TapRequest(mode="system", sink="speakers"))
+        journal_at_switch = self.tmp / "journal-at-switch.json"
+        with mock.patch.dict(os.environ,
+                             {"AFD_MOCK_JOURNAL_AT_SWITCH": str(journal_at_switch)}):
+            tap = self.open_tap(TapRequest(mode="system", sink="speakers"))
         during = self.snapshot()["streams"]
         self.assertEqual(during[20]["sink"], CAPTURE_SINK)
         self.assertIs(during[20]["upmix"], False)
+        # Off while it still played on its own sink: not one widened sample is captured.
+        self.assertEqual(ms.find_stream(ms.read_state(self.state_path), 20)["switched_on"],
+                         ["speakers"])
+        # A crash right at the switch would have left a journal that names the stream.
+        self.assertIn("20", json.loads(journal_at_switch.read_text(encoding="utf-8"))["upmix"])
         # A stream that synthesizes nothing is left exactly as it was.
         self.assertIs(during[21]["upmix"], True)
         # Switched off before its first sample reached the capture sink: nothing to report.
@@ -548,6 +603,30 @@ class ServerLifecycleCase(unittest.TestCase):
         after = self.snapshot()["streams"][30]
         self.assertEqual((after["sink"], after["upmix"]), ("speakers", True))
 
+    def test_upmix_of_a_stream_that_ended_does_not_keep_the_journal(self) -> None:
+        self.make_alpha_upmix()
+        tap = self.open_tap(TapRequest(mode="system", sink="speakers"))
+        self.update_state(lambda state: state["sink_inputs"].remove(ms.find_stream(state, 20)))
+        report = tap.close()
+        self.assertEqual(report.warnings, ())
+        self.assertEqual(server.state(), "inactive")
+
+    def test_next_tap_inherits_an_upmix_the_repair_could_not_switch_back(self) -> None:
+        self.make_alpha_upmix()
+        before = self.snapshot()
+        child = self.spawn_child(mode="system", sink="speakers", listen=True)
+        self.wait_child_ready(child)
+        self.kill_child(child)
+        # The node does not answer while the next capture starts.
+        with mock.patch.dict(os.environ, {"AFD_MOCK_PW_CLI_INERT": "1"}):
+            tap = self.open_tap(TapRequest(mode="exec", sink="speakers", listen=False))
+        self.assertIs(self.snapshot()["streams"][20]["upmix"], False)
+        self.assertTrue([message for message in tap.warnings if "stream 20" in message],
+                        tap.warnings)
+        tap.close()
+        self.assert_restored(before, self.snapshot())
+        self.assertEqual(server.state(), "inactive")
+
     def test_stream_shaped_like_the_sink_is_never_touched(self) -> None:
         self.make_alpha_upmix()
         tap = self.open_tap(TapRequest(
@@ -555,7 +634,7 @@ class ServerLifecycleCase(unittest.TestCase):
         self.assertIs(self.snapshot()["streams"][20]["upmix"], True)
         self.assertEqual(tap.warnings, ())
 
-    def test_upmix_that_cannot_be_switched_off_or_read_is_a_warning(self) -> None:
+    def test_upmix_that_cannot_be_switched_off_is_a_warning(self) -> None:
         self.make_alpha_upmix()
         with mock.patch.dict(os.environ, {"AFD_MOCK_PW_CLI_INERT": "1"}):
             tap = self.open_tap(TapRequest(mode="system", sink="speakers"))
@@ -565,11 +644,19 @@ class ServerLifecycleCase(unittest.TestCase):
         self.assertIn("--layout stereo", stuck[0])
         tap.close()
 
+        # Without PipeWire's own tools the stream's property list still tells, and only the
+        # stream that really upmixes is named.
+        before = self.snapshot()
         with mock.patch.dict(os.environ, {"AFD_PW_DUMP": str(self.tmp / "no-such-pw-dump")}):
             tap = self.open_tap(TapRequest(mode="system", sink="speakers"))
-        unknown = [message for message in tap.warnings if "pw-dump" in message]
-        self.assertEqual(len(unknown), 1, tap.warnings)
-        self.assertIn("--layout", unknown[0])
+            self.assertEqual(len(tap.warnings), 1, tap.warnings)
+            self.assertIn("stream 20 ", tap.warnings[0])
+            self.assertIn("pw-dump", tap.warnings[0])
+            self.assertIn("--layout stereo", tap.warnings[0])
+            report = tap.close()
+        self.assertEqual(report.warnings, ())
+        self.assert_restored(before, self.snapshot())
+        self.assertEqual(server.state(), "inactive")
 
     def test_repair_switches_upmix_back_on_after_sigkill(self) -> None:
         self.make_alpha_upmix()
@@ -611,6 +698,13 @@ class ServerLifecycleCase(unittest.TestCase):
         self.assertEqual(tap.warnings, ())
         tap.close()
 
+        # A sink that has to serve programs of any rate runs at the default sink's; the
+        # graph could carry this one, so the remedy is the capture rate.
+        tap = self.open_tap(TapRequest(mode="system", sink="speakers"))
+        self.assertEqual(tap.spec.rate, 48000)
+        self.assertIn("--rate 44100", self.warnings_about(tap, 20)[0])
+        tap.close()
+
         def native_pulseaudio(state):
             state["server"]["name"] = "pulseaudio"
             del state["server"]["clock"]
@@ -644,18 +738,25 @@ class ServerLifecycleCase(unittest.TestCase):
 
     def test_sigkill_leaves_stale_journal_and_repair_restores_without_handle(self) -> None:
         before = self.snapshot()
-        child = self.spawn_child(mode="isolate", selectors=["alpha"], sink="speakers",
-                                 listen=True, follow=False)
+        marker = self.tmp / "subscribe.pid"
+        with mock.patch.dict(os.environ, {"AFD_MOCK_SUBSCRIBE_MARKER": str(marker)}):
+            child = self.spawn_child(mode="isolate", selectors=["alpha"], sink="speakers",
+                                     listen=True, follow=False)
         ready = self.wait_child_ready(child)
         self.assertEqual(ready["mode"], "isolate")
         self.assertEqual(ready["sink_name"], CAPTURE_SINK)
         self.assertEqual(server.state(), "active")
+        self.wait_until("the child's event subscription", marker.exists)
+        subscriber = int(marker.read_text(encoding="utf-8"))
         with self.assertRaises(Busy):
             server.open_tap(TapRequest(mode="isolate", selectors=("beta",), sink="speakers",
                                        follow=False))
 
         self.kill_child(child)
         self.assertEqual(server.state(), "stale")
+        # The killed owner's event subscriber must not be left running for ever.
+        self.wait_until("the orphaned subscriber to exit",
+                        lambda: not os.path.exists("/proc/%d" % subscriber))
         crashed = self.snapshot()
         self.assertEqual(crashed["streams"][20]["sink"], CAPTURE_SINK)
         self.assertIn(CAPTURE_SINK, crashed["sinks"])

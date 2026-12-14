@@ -133,6 +133,9 @@ def make_stream(index: int, sink: str, format: str = DEFAULT_FORMAT,
         "channelmix.lfe-cutoff": 0.0,
     }
     mixer.update(channelmix or {})
+    # A stream created with mixer settings lists them among its properties.
+    for key, value in (channelmix or {}).items():
+        props[key] = str(value).lower() if isinstance(value, bool) else str(value)
     if pid is not None:
         props["application.process.id"] = str(pid)
     props.update(properties or {})

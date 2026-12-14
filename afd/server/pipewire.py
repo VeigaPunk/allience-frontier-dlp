@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 import time
-from typing import Any, Dict, FrozenSet, NamedTuple, Optional, Sequence
+from typing import Any, Dict, FrozenSet, Mapping, NamedTuple, Optional, Sequence
 
 from afd.contracts import tool
 
@@ -58,6 +59,11 @@ def _run(args: Sequence[str], timeout: float = 5.0) -> Optional[str]:
     except (OSError, subprocess.TimeoutExpired):
         return None
     return None if completed.returncode else completed.stdout
+
+
+def tools_present() -> bool:
+    """Whether the tools that read and switch a stream node are installed."""
+    return all(shutil.which(tool(name)) is not None for name in ("pw-dump", "pw-cli"))
 
 
 def graph_rates() -> Optional[GraphRates]:
@@ -121,6 +127,27 @@ def upmix(node_id: str, serial: Optional[str] = None) -> Optional[Upmix]:
             except (TypeError, ValueError):
                 return None
     return None
+
+
+def declared_upmix(properties: Mapping[str, str]) -> Upmix:
+    """The upmix settings a stream was created with, from its property list.
+
+    Configuration and clients put `channelmix.*` into the stream's properties, which the
+    pulse protocol lists; a stream without them runs on PipeWire's defaults, which
+    synthesize nothing. A later change to the running node is not reflected here.
+    """
+    def number(key: str) -> float:
+        try:
+            return float(properties.get(key) or 0.0)
+        except ValueError:
+            return 0.0
+
+    return Upmix(
+        str(properties.get("channelmix.upmix", "true")).strip().lower() in ("true", "1"),
+        str(properties.get("channelmix.upmix-method") or "none"),
+        number("channelmix.fc-cutoff"),
+        number("channelmix.lfe-cutoff"),
+    )
 
 
 def set_upmix(node_id: str, enabled: bool, serial: Optional[str] = None,

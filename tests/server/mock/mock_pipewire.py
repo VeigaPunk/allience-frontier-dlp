@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -64,6 +65,13 @@ def pw_cli(argv: Sequence[str]) -> int:
         # A node may ignore a parameter it was sent; the caller has to read it back.
         if os.environ.get("AFD_MOCK_PW_CLI_INERT"):
             return 0
+        # Evidence for tests of ordering: where the stream played and what the crash
+        # journal held at the moment its mixer was switched.
+        stream.setdefault("switched_on", []).append(ms.sink_name_of(state, stream))
+        journal = os.path.join(os.environ.get("AFD_RUNTIME_DIR", ""), "tap.json")
+        keep = os.environ.get("AFD_MOCK_JOURNAL_AT_SWITCH")
+        if keep and os.path.isfile(journal):
+            shutil.copyfile(journal, keep)
         for key, raw in _PARAM_RE.findall(argv[3]):
             if raw in ("true", "false"):
                 value: Any = raw == "true"
