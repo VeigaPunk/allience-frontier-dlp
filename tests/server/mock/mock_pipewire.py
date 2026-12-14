@@ -34,6 +34,7 @@ def _node(state: Dict[str, Any], node_id: str) -> Optional[Dict[str, Any]]:
 
 
 def pw_dump(argv: Sequence[str]) -> int:
+    ms.slow_server()
     state = ms.read_state(_state_path())
     stream = _node(state, argv[0]) if argv else None
     objects: List[Dict[str, Any]] = []
@@ -54,6 +55,7 @@ def pw_dump(argv: Sequence[str]) -> int:
 
 
 def pw_cli(argv: Sequence[str]) -> int:
+    ms.slow_server()
     if len(argv) != 4 or argv[0] != "set-param" or argv[2] != "Props":
         print("Error: unsupported mock pw-cli command", file=sys.stderr)
         return 1
@@ -84,6 +86,7 @@ def pw_cli(argv: Sequence[str]) -> int:
 
 
 def pw_metadata(argv: Sequence[str]) -> int:
+    ms.slow_server()
     clock = ms.read_state(_state_path()).get("server", {}).get("clock")
     if not clock:
         print("mock PipeWire: no settings metadata", file=sys.stderr)
