@@ -3,16 +3,13 @@
 The tests in this package drive the real ``afd`` command against a real audio server. They
 run only with ``AFD_LIVE=1``.
 
-By default they start a PipeWire graph of their own (``pipewire``, ``wireplumber`` and
-``pipewire-pulse`` in a private runtime directory, with every hardware monitor switched off
-and no session bus). Nothing they do can reach the audio of the desktop they run on, so they
-are free to take over that graph's default sink and to compare its complete state before and
-after a capture.
-
-``AFD_LIVE_SERVER=session`` runs them on the caller's own server instead, under the rules of
-docs/CONTRACT.md: null sinks only, a capture sink and a runtime directory of their own, the
-default sink never changed, no foreign stream moved, every module unloaded. Tests that would
-take over the default sink are skipped there.
+They start a PipeWire graph of their own (``pipewire``, ``wireplumber`` and ``pipewire-pulse``
+in a private runtime directory, with every hardware monitor switched off and no session bus)
+and never touch the audio server of the desktop they run on. That is what lets them take over
+a default sink, and what keeps a stream that afd puts back on the wrong sink from being heard:
+the only sinks that exist are the null sinks the tests load. Each test has two of them, the
+graph's default sink and the sink its player plays to, so that "back where it came from" and
+"on the default sink" are different places.
 
 Temporary files go to ``AFD_TEST_SCRATCH`` (see tests/scratch.py); set
 ``AFD_KEEP_TEST_ARTIFACTS=1`` to keep the logs and recordings of a run.
@@ -51,7 +48,6 @@ from ..scratch import scratch_root
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LIVE = os.environ.get("AFD_LIVE") == "1"
-SERVER_MODE = os.environ.get("AFD_LIVE_SERVER") or "private"
 RATE = 48000
 
 # -60 dBFS relative to the tone on its own channel.
@@ -72,21 +68,9 @@ FFPROBE = "ffprobe"
 PACTL = "pactl"
 PACAT = "pacat"
 
-# Other afd test runs on a shared session server name their objects like this.
-_TEST_PREFIX = "afd_t_"
-
-
 def live_only(obj: Any) -> Any:
     """Mark a test class or function as needing AFD_LIVE=1."""
     return unittest.skipUnless(LIVE, "live audio test: set AFD_LIVE=1")(obj)
-
-
-def private_server_only(obj: Any) -> Any:
-    """Mark a test that takes over the default sink: never on somebody's own server."""
-    return unittest.skipUnless(
-        SERVER_MODE == "private",
-        "takes over the default sink; runs on the private test server only",
-    )(obj)
 
 
 # --- the private audio server ---------------------------------------------------------------
@@ -153,10 +137,7 @@ class PrivateServer:
     def start(self) -> None:
         missing = [name for name in self.DAEMONS if shutil.which(name) is None]
         if missing:
-            raise unittest.SkipTest(
-                "the private test server needs %s; AFD_LIVE_SERVER=session uses your own "
-                "server instead" % ", ".join(missing)
-            )
+            raise unittest.SkipTest("the private test server needs %s" % ", ".join(missing))
         socket_path = self.runtime / "pulse" / "native"
         if len(str(socket_path)) > 100:
             raise unittest.SkipTest("scratch path too long for a unix socket: %s" % socket_path)
@@ -465,25 +446,14 @@ class LiveCase(unittest.TestCase):
                   if importlib.util.find_spec(name) is None]
         if absent:
             raise unittest.SkipTest("not importable: %s" % ", ".join(absent))
-        if SERVER_MODE == "private":
-            cls.server_env = private_server().environment()
-        elif SERVER_MODE == "session":
-            cls.server_env = {}
-            info = subprocess.run(
-                [PACTL, "info"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, universal_newlines=True, timeout=20,
-            )
-            if info.returncode != 0:
-                raise unittest.SkipTest("no reachable audio server: %s" % info.stderr.strip())
-        else:
-            raise unittest.SkipTest("AFD_LIVE_SERVER must be private or session, not %r" % SERVER_MODE)
+        cls.server_env = private_server().environment()
 
     def setUp(self) -> None:
         super().setUp()
-        self.private = SERVER_MODE == "private"
-        self.base = _TEST_PREFIX + "cli_" + uuid.uuid4().hex[:10]
+        self.base = "afd_t_cli_" + uuid.uuid4().hex[:10]
         self.capture_sink = self.base + "_sink"
-        self.speakers = self.base + "_speakers"
+        self.speakers = self.base + "_speakers"      # where the test's player plays
+        self.default_out = self.base + "_default"    # the graph's default sink
         self.run_dir = scratch_root("live") / self.base
         self.artifacts = self.run_dir / "artifacts"
         self.log_dir = self.run_dir / "logs"
@@ -685,37 +655,13 @@ class LiveCase(unittest.TestCase):
             ))
         return streams
 
-    def _foreign_test_object(self, text: str) -> bool:
-        """On a shared server: something another afd test run created, not this test."""
-        return not self.private and _TEST_PREFIX in text and self.base not in text
-
     def server_state(self) -> ServerState:
         return ServerState(
             default_sink=self.default_sink(),
-            modules=tuple(sorted(
-                (name, argument) for _index, name, argument in self.module_entries()
-                if not self._foreign_test_object(argument)
-            )),
-            sinks=tuple(sorted(name for name in self.sink_names()
-                               if not self._foreign_test_object(name))),
-            streams=tuple(sorted(
-                stream for stream in self._streams()
-                if not self._foreign_test_object(stream[1] + " " + stream[2])
-            )),
+            modules=tuple(sorted((name, argument) for _index, name, argument in self.module_entries())),
+            sinks=tuple(sorted(self.sink_names())),
+            streams=tuple(sorted(self._streams())),
         )
-
-    def _moved_streams(self, before: ServerState, after: ServerState) -> List[Tuple[Any, ...]]:
-        """Streams that are not on the sink they were on.
-
-        On the private server the stream lists must be equal. On somebody's own server other
-        programs start and stop playing meanwhile, which afd neither causes nor prevents, so
-        only streams that exist at both moments are compared.
-        """
-        if self.private:
-            return sorted(set(before.streams) ^ set(after.streams))
-        placed = {index: sink for index, _name, sink in after.streams}
-        return [stream for stream in before.streams
-                if stream[0] in placed and placed[stream[0]] != stream[2]]
 
     def assert_state_restored(self, before: ServerState, timeout: float = 10.0) -> None:
         """G5: modules, sinks, the default sink and every stream's sink are as before."""
@@ -729,8 +675,10 @@ class LiveCase(unittest.TestCase):
                                     ("sink", before.sinks, after.sinks)):
                 found.extend("%s gone: %s" % (label, item) for item in was if item not in now)
                 found.extend("%s added: %s" % (label, item) for item in now if item not in was)
-            found.extend("stream not where it was: %s" % (stream,)
-                         for stream in self._moved_streams(before, after))
+            found.extend("stream gone or not where it was: %s" % (stream,)
+                         for stream in before.streams if stream not in after.streams)
+            found.extend("stream added or moved here: %s" % (stream,)
+                         for stream in after.streams if stream not in before.streams)
             found.extend("afd module left behind: %s" % (module,)
                          for module in self.module_entries() if self.capture_sink in module[2])
             return found
@@ -780,23 +728,30 @@ class LiveCase(unittest.TestCase):
 
     # -- sinks and players of the test's own ---------------------------------------------
 
-    def load_speakers(self, layout: str = "stereo") -> str:
-        """A null sink standing in for the speakers; the default sink on the private server."""
+    def _load_null_sink(self, name: str, layout: str) -> None:
         channels = formats.layout_channels(layout)
         proc = self.pactl(
-            "load-module", "module-null-sink", "sink_name=" + self.speakers,
+            "load-module", "module-null-sink", "sink_name=" + name,
             "rate=%d" % RATE, "format=float32le", "channels=%d" % len(channels),
             "channel_map=" + ",".join(formats.ff_to_pulse_map(channels)),
         )
         if proc.returncode != 0:
             self.fail("cannot load the null sink: %s" % proc.stderr.strip())
         self._modules.append(int(proc.stdout.strip().splitlines()[-1]))
-        self.wait_for(lambda: self.speakers in self.sink_names(), 10, "null sink %s" % self.speakers)
-        if self.private:
-            self._previous_default = self.default_sink()
-            switched = self.pactl("set-default-sink", self.speakers)
-            self.assertEqual(switched.returncode, 0, switched.stderr)
-            self.wait_for(lambda: self.default_sink() == self.speakers, 10, "the default sink")
+        self.wait_for(lambda: name in self.sink_names(), 10, "null sink %s" % name)
+
+    def load_speakers(self, layout: str = "stereo") -> str:
+        """The two sinks of a test: the default sink, and the one its player plays to.
+
+        They differ on purpose. A stream that afd fails to put back falls to the default sink;
+        with one sink for both, that would look like a correct restore.
+        """
+        self._load_null_sink(self.default_out, "stereo")
+        self._load_null_sink(self.speakers, layout)
+        self._previous_default = self.default_sink()
+        switched = self.pactl("set-default-sink", self.default_out)
+        self.assertEqual(switched.returncode, 0, switched.stderr)
+        self.wait_for(lambda: self.default_sink() == self.default_out, 10, "the default sink")
         return self.speakers
 
     def start_player(self, layout: str, lead: float, program: float, tail: float,
@@ -1063,7 +1018,7 @@ class LiveCase(unittest.TestCase):
         if self._previous_default:
             self._quiet([PACTL, "set-default-sink", self._previous_default])
         # Our own modules by index, then anything a failed repair left under afd's sink name.
-        unload = list(self._modules)
+        unload = list(reversed(self._modules))
         try:
             unload += [index for index, _name, argument in self.module_entries()
                        if index not in unload and self.capture_sink in argument]

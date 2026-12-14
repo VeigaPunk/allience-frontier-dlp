@@ -12,8 +12,7 @@ from pathlib import Path
 
 from afd.contracts import Exit
 
-from .support import (RATE, LiveCase, _pid_alive, capture_args, live_only,
-                      private_server_only)
+from .support import RATE, LiveCase, _pid_alive, capture_args, live_only
 
 
 @live_only
@@ -53,12 +52,11 @@ class ServerStateTests(LiveCase):
         self.assert_capture(output, "stereo", "monitor")
         self.assert_state_restored(before)
 
-    @private_server_only
     def test_system_capture_takes_the_default_sink_and_gives_it_back(self) -> None:
         self.load_speakers("stereo")
         player = self.start_player("stereo", lead=6.0, program=2.0, tail=5.0, amplitude=0.2)
         before = self.server_state()
-        self.assertEqual(before.default_sink, self.speakers)
+        self.assertEqual(before.default_sink, self.default_out)
         output = self.artifacts / "system.flac"
 
         running = self.cli_background(capture_args(
@@ -78,6 +76,35 @@ class ServerStateTests(LiveCase):
         self.assert_channel_isolation(audio, "stereo")
         self.assertEqual(self.stream_sink(self.base), self.speakers)
         self.assert_state_restored(before)
+
+    def test_streams_that_start_while_afd_waits_go_back_to_their_own_sink(self) -> None:
+        """G5 for the hotkey case: afd is started first and the program afterwards.
+
+        A stream is taken over within milliseconds of its creation then, at a moment when the
+        server may not have placed it on a sink yet. Wherever afd first saw it, it has to go
+        back to the sink its program chose, which here is not the default sink. The window is
+        narrow, so several programs are started one after another.
+        """
+        self.load_speakers("stereo")
+        misplaced = []
+        for round_number in range(12):
+            output = self.artifacts / ("waited-%02d.flac" % round_number)
+            running = self.cli_background(capture_args(
+                "record", ["--app", self.base, "--wait", "20"], output,
+                "--no-listen", "--duration", "0.6"))
+            time.sleep(0.3)
+            player = self.start_player("stereo", lead=0.0, program=30.0, tail=0.0, amplitude=0.2)
+            summary = self.summary(self.finish(running, timeout=60))
+            self.wait_for(lambda: self.stream_sink(self.base) != self.capture_sink, 10,
+                          "the stream to leave the capture sink")
+            time.sleep(0.3)
+            where = self.stream_sink(self.base)
+            if where != self.speakers:
+                misplaced.append("round %d: on %s; restore reported %s" % (
+                    round_number, where, summary["restore"]))
+            self._terminate(player.process)
+            self.wait_stream_gone(self.base)
+        self.assertEqual(misplaced, [], "streams were not put back on %s" % self.speakers)
 
     def test_stop_repairs_after_a_killed_worker(self) -> None:
         self.load_speakers("stereo")

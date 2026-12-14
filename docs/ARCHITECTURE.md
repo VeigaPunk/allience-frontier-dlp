@@ -233,8 +233,8 @@ stateDiagram-v2
 - **`stop`** sends the worker `SIGTERM`, which is the clean stop of a capture, waits for the
   result file and prints the path of every file written. A worker that was still waiting for
   its target ends at once and `stop` reports that nothing was recorded. When the worker is
-  gone without a result, `stop` calls `afd.server.repair()`, prints `repaired`, and names the
-  master the dead worker left behind. Without any session it reports `NotActive` (exit 3), or
+  gone without a result, `stop` calls `afd.server.repair()`, prints `repaired` and whatever
+  the repair could not put right, and names the master the dead worker left behind. Without any session it reports `NotActive` (exit 3), or
   repairs when the server still holds leftovers.
 - **`toggle`** is `stop` when a worker is alive and `start` otherwise, under one lock.
 - **`status`** prints `active` (a worker or a foreground capture is running), `stale` (a
@@ -294,5 +294,5 @@ session bus — play one tone per channel with known silence around it, capture 
 real `afd` command in every mode, and check the file (layout, each tone on its own channel,
 the program sample for sample), the manifest, and the server's modules, sinks, default sink
 and stream placement before and after, including after a killed worker and after `Ctrl-C` in
-a terminal. With `AFD_LIVE_SERVER=session` they run on the caller's own server under the
-rules of the contract.
+a terminal. The player's sink is never the graph's default sink, so a stream that is not put
+back where it came from cannot pass for restored.

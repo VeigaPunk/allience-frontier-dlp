@@ -11,7 +11,7 @@ import shlex
 import shutil
 
 from .support import (FFMPEG, RATE, LiveCase, capture_args, live_only, player_command,
-                      private_server_only, program_source)
+                      program_source)
 
 
 @live_only
@@ -107,8 +107,7 @@ class StereoProgramTests(LiveCase):
         self.assertEqual(self.status()["state"], "inactive")
         self.assert_state_restored(before)
 
-    @private_server_only
-    def test_listen_keeps_the_program_on_the_speakers(self) -> None:
+    def test_listen_keeps_the_program_audible_on_the_default_output(self) -> None:
         self.load_speakers("stereo")
         player = self.start_player("stereo", lead=5.0, program=2.0, tail=5.0, amplitude=0.2)
         before = self.server_state()
@@ -117,10 +116,11 @@ class StereoProgramTests(LiveCase):
         running = self.cli_background(capture_args(
             "record", ["--app", self.base], output, "--stop-after-silence", "0.7"))
         attached = self.wait_recording(self.capture_sink + ".monitor", running)
-        # The program left the speakers for the capture sink; something must play it back there.
+        # The program left its sink for the capture sink; afd must play it on the default
+        # output meanwhile, or the user hears nothing.
         self.assertEqual(self.stream_sink(self.base), self.capture_sink)
-        self.assertTrue(self.other_streams_on(self.speakers, self.base),
-                        "nothing feeds the speakers while the program is captured")
+        self.assertTrue(self.other_streams_on(self.default_out, self.base),
+                        "nothing plays on the default output while the program is captured")
         self.assert_recording_before_program(player, attached)
         self.finish(running)
 

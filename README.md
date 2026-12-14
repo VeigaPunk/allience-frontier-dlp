@@ -538,10 +538,9 @@ suite has to pass on Python 3.9 and on the current Python.
 With `AFD_LIVE=1` the end-to-end tests in `tests/integration/` start a PipeWire graph of their
 own — `pipewire`, `wireplumber` and `pipewire-pulse` in a private runtime directory, without
 hardware and without a session bus — and run every capture mode against it through the real
-command, so they cannot touch the audio of the desktop they run on.
-`AFD_LIVE_SERVER=session` runs them on your own server instead, on null sinks only and without
-the tests that take over the default sink. The live tests of the individual packages run on
-your own server, on null sinks. `AFD_TEST_SCRATCH` names the directory for temporary files.
+command, so they cannot touch the audio of the desktop they run on. The live tests of the
+individual packages run on your own server, on null sinks they load themselves.
+`AFD_TEST_SCRATCH` names the directory for temporary files.
 
 | Path | Contents |
 | --- | --- |

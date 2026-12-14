@@ -29,15 +29,16 @@ class FakeServer:
         self.state_name = state_name
         self.calls = []
         self.repairs = 0
+        self.repair_warnings = []
 
     def state(self) -> str:
         self.calls.append("state")
         return self.state_name
 
-    def repair(self) -> object:
+    def repair(self) -> contracts.RestoreReport:
         self.calls.append("repair")
         self.repairs += 1
-        return object()
+        return contracts.RestoreReport(warnings=tuple(self.repair_warnings))
 
 
 class SessionTests(unittest.TestCase):
@@ -727,6 +728,21 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(payload["session_id"], state["session_id"])
         self.assertEqual(fake.repairs, 2)
         self.assertIsNone(session._load_state())
+
+    def test_stop_says_what_the_repair_could_not_put_right(self) -> None:
+        warning = "stream 7 is on speakers instead of restored sink headphones"
+        fake = FakeServer("stale")
+        fake.repair_warnings = [warning]
+        self._write_state("dead", pid=999999, start="1")
+        with self._server_patch(fake):
+            code, text, err = self._run_text(session.stop)
+            self.assertEqual((code, text), (int(contracts.Exit.OK), "repaired\n"))
+            self.assertEqual(err, "afd: warning: %s\n" % warning)
+
+            self._write_state("dead", pid=999999, start="1")
+            code, payload, err = self._run_json(session.stop, True)
+        self.assertEqual(payload["warnings"], [warning])
+        self.assertEqual(err, "")
 
     def test_stop_without_state_and_inactive_server_raises_not_active(self) -> None:
         fake = FakeServer("inactive")
