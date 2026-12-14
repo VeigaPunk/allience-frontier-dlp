@@ -1,0 +1,67 @@
+Sink Input #617
+	Driver: PipeWire
+	Owner Module: n/a
+	Client: 616
+	Sink: 611
+	Sample Specification: s16le 2ch 48000Hz
+	Channel Map: front-left,front-right
+	Format: pcm, format.sample_format = "\"s16le\""  format.rate = "48000"
+	Corked: no
+	Mute: yes
+	Volume: front-left: 26214 /  40% / -23.88 dB,   front-right: 65536 / 100% / 0.00 dB
+	        balance 0.00
+	Buffer Latency: 0 usec
+	Sink Latency: 0 usec
+	Resample method: PipeWire
+	Properties:
+		media.name = "第一行 \"quoted\" and C:\\temp\\file
+第二行 \\ end"
+		application.name = "再生アプリ — 测试"
+		application.process.binary = "probe-bin"
+		application.process.id = "324178"
+		application.process.user = "vgpnk"
+		test.equals = "a=b=c"
+		test.empty = ""
+		test.bsquote = "left \\" right"
+		test.trailing = "ends\"
+		test.c-style = "C:\\new\\table"
+		test.escaped-newline = "line1\nline2"
+		test.tab = "a\tb"
+		test.multiline = "first
+		application.name = \"not a key\"
+last"
+	Ports:
+		object.path = "must-not-be-a-property"
+
+Sink Input #618
+	Driver: PipeWire
+	Owner Module: n/a
+	Client: 619
+	Sink: 52
+	Sample Specification: s32le 3ch 48000Hz
+	Channel Map: front-left,front-right,aux0
+	Corked: yes
+	Mute: no
+	Buffer Latency: 0 usec
+	Sink Latency: 0 usec
+	Resample method: PipeWire
+	Properties:
+		application.process.binary = "aux-player"
+
+Sink Input #619
+	Driver: PipeWire
+	Owner Module: n/a
+	Client: 620
+	Sink: alsa_output.pci-0000_01_00.1.hdmi-stereo
+	Sample Specification: float32le 1ch 44100Hz
+	Channel Map: mono
+	Corked: no
+	Mute: no
+	Volume: mono: 42598 /  65% / -6.00 dB
+	        balance 0.00
+	Buffer Latency: 0 usec
+	Sink Latency: 0 usec
+	Resample method: PipeWire
+	Properties:
+		media.name = "only media"
+		application.process.id = "not-a-number"
