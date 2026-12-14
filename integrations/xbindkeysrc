@@ -1,0 +1,3 @@
+# Any X11 desktop: append to ~/.xbindkeysrc, then run `xbindkeys` (or `killall -HUP xbindkeys`).
+"afd toggle"
+  Scroll_Lock
