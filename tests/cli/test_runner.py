@@ -43,9 +43,10 @@ from afd.contracts import (
     SampleSpec,
     Stream,
     TapRequest,
+    UsageError,
 )
 
-from .scratch import scratch_root
+from ..scratch import scratch_root
 
 BASE = scratch_root("runner-tests")
 MODULE_NAMES = ("afd.server", "afd.capture", "afd.post")
@@ -409,8 +410,8 @@ class RunnerPipelineTests(_RunnerTestCase):
         self.assertEqual(request.source, fakes.tap.source)
         self.assertEqual(request.spec, fakes.tap.spec)
         self.assertEqual(request.channels, ("FL", "FR"))
-        self.assertEqual(request.master_path.parent, Path(os.environ["AFD_RUNTIME_DIR"]))
-        self.assertTrue(request.master_path.name.startswith("master-"))
+        self.assertEqual(request.master_path.parent, expected_output.parent)
+        self.assertTrue(request.master_path.name.startswith("afd-master-"))
         self.assertEqual(request.master_path.suffix, ".caf")
         self.assertEqual(request.backend, options.backend)
         self.assertEqual(request.duration_s, options.duration_s)
@@ -525,6 +526,47 @@ class RunnerPipelineTests(_RunnerTestCase):
         )
 
 
+class MasterLocationTests(_RunnerTestCase):
+    def test_master_is_recorded_where_the_output_goes(self) -> None:
+        music = self.scratch / "music"
+        music.mkdir()
+        cases = (
+            (str(music / "take.flac"), music),
+            (str(music / "take"), music),
+            (str(music), music),
+            (str(self.scratch / "new" / "dir") + os.sep, self.scratch / "new" / "dir"),
+            (str(self.scratch / "new2" / "take.flac"), self.scratch / "new2"),
+        )
+        for requested, directory in cases:
+            with self.subTest(requested=requested):
+                master = runner.master_path(requested, "flac")
+                self.assertEqual(master.parent, directory)
+                self.assertTrue(directory.is_dir())
+                self.assertFalse(master.exists())
+
+        previous = os.getcwd()
+        os.chdir(str(music))
+        try:
+            self.assertEqual(runner.master_path(None, "flac").parent, music)
+        finally:
+            os.chdir(previous)
+        self.assertNotEqual(runner.master_path(None, "flac"), runner.master_path(None, "flac"))
+
+    @unittest.skipIf(os.geteuid() == 0, "root can write anywhere")
+    def test_unwritable_output_directory_is_refused_before_the_capture(self) -> None:
+        locked = self.scratch / "locked"
+        locked.mkdir()
+        locked.chmod(0o500)
+        fakes = self._new_fakes()
+        try:
+            with _fake_packages(fakes):
+                with self.assertRaises(UsageError):
+                    runner.run_capture(self._make_options(output=str(locked / "take.flac")))
+        finally:
+            locked.chmod(0o700)
+        self.assertEqual(fakes.events, [])
+
+
 class RunnerLockTests(_RunnerTestCase):
     def test_lock_is_held_while_routing_is_changed_and_free_for_post_processing(self) -> None:
         fakes = self._new_fakes()
@@ -555,7 +597,7 @@ class RunnerLockTests(_RunnerTestCase):
                 runner.run_capture(self._make_options())
 
         self.assertEqual(fakes.events, [])
-        self.assertEqual(list(Path(os.environ["AFD_RUNTIME_DIR"]).glob("master-*")), [])
+        self.assertEqual(list((self.scratch / "dest").glob("afd-master-*")), [])
 
     def test_lock_is_released_when_the_recorder_fails(self) -> None:
         fakes = self._new_fakes()
@@ -593,6 +635,52 @@ class RunnerSignalTests(_RunnerTestCase):
         request = fakes.record_calls[0][0]
         self.assertFalse(request.master_path.exists())
         self.assertFalse(summary.master_kept)
+
+    def test_signal_while_still_opening_gives_up_at_once(self) -> None:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signal=signum):
+                fakes = self._new_fakes()
+                waited: List[float] = []
+
+                def wait_for_the_target(request: TapRequest) -> _FakeTap:
+                    # Like `--wait`: the server waits for a stream that never starts.
+                    fakes.events.append("open_tap")
+                    started = time.monotonic()
+                    try:
+                        threading.Timer(0.1, os.kill, (os.getpid(), signum)).start()
+                        time.sleep(10.0)
+                    finally:
+                        waited.append(time.monotonic() - started)
+                    return fakes.tap
+
+                fakes.open_tap = wait_for_the_target
+                with _fake_packages(fakes):
+                    with self.assertRaises(runner.CaptureAborted) as raised:
+                        runner.run_capture(self._make_options())
+
+                self._assert_clean()
+                self.assertLess(waited[0], 5.0, "the stop waited for the target instead of ending")
+                self.assertEqual(fakes.events, ["open_tap"])
+                self.assertIn("nothing was recorded", str(raised.exception))
+                self.assertEqual(list((self.scratch / "dest").glob("afd-master-*")), [])
+                self.assertFalse(runner.capture_running())
+
+    def test_signal_while_routing_is_restored_does_not_interrupt_the_restore(self) -> None:
+        fakes = self._new_fakes()
+        close = fakes.tap.close
+
+        def interrupted_close() -> RestoreReport:
+            os.kill(os.getpid(), signal.SIGINT)
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(0.05)
+            return close()
+
+        fakes.tap.close = interrupted_close
+        with _fake_packages(fakes):
+            summary = runner.run_capture(self._make_options())
+
+        self.assertEqual(fakes.events, ["open_tap", "record", "tap.close", "process"])
+        self.assertEqual(len(summary.outputs), 1)
 
     def test_term_and_hup_finish_cleanly(self) -> None:
         for signum in (signal.SIGTERM, signal.SIGHUP):
@@ -664,7 +752,8 @@ class RunnerCommandTests(_RunnerTestCase):
         pid_file = self.scratch / "child.pid"
         code = (
             "import os, pathlib, sys\n"
-            "pathlib.Path(sys.argv[1]).write_text(os.environ.get('PULSE_SINK', '<missing>'), encoding='utf-8')\n"
+            "pathlib.Path(sys.argv[1]).write_text(os.environ.get('PULSE_SINK', '<missing>') + ' '"
+            " + os.environ.get('PIPEWIRE_NODE', '<missing>'), encoding='utf-8')\n"
             "pathlib.Path(sys.argv[2]).write_text(str(os.getpid()), encoding='utf-8')\n"
             "sys.exit(7)\n"
         )
@@ -688,7 +777,8 @@ class RunnerCommandTests(_RunnerTestCase):
         self._assert_clean()
         self._assert_no_watcher()
         self.assertEqual(fakes.events, ["open_tap", "record", "tap.close", "process"])
-        self.assertEqual(env_file.read_text(encoding="utf-8"), "tap-test-sink")
+        # Both ways a program can be told where to play: PulseAudio protocol and PipeWire.
+        self.assertEqual(env_file.read_text(encoding="utf-8"), "tap-test-sink tap-test-sink")
         pid = self._wait_pid_file(pid_file)
         self.assertTrue(self._pid_gone(pid), "command process %d outlived the capture" % pid)
         self.assertEqual(summary.command_exit_status, 7)

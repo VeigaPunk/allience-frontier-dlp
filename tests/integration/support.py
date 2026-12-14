@@ -14,7 +14,7 @@ docs/CONTRACT.md: null sinks only, a capture sink and a runtime directory of the
 default sink never changed, no foreign stream moved, every module unloaded. Tests that would
 take over the default sink are skipped there.
 
-Temporary files go to ``AFD_TEST_SCRATCH`` (see tests/cli/scratch.py); set
+Temporary files go to ``AFD_TEST_SCRATCH`` (see tests/scratch.py); set
 ``AFD_KEEP_TEST_ARTIFACTS=1`` to keep the logs and recordings of a run.
 
 Signals are synthesized with ffmpeg ``lavfi``. Tones sit on exact DFT bins of the analysis
@@ -25,15 +25,19 @@ from __future__ import annotations
 import array
 import atexit
 import ctypes
+import fcntl
 import importlib.util
 import json
 import math
 import os
+import pty
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import termios
+import threading
 import time
 import unittest
 import uuid
@@ -43,7 +47,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from afd import contracts, formats
 
-from ..cli.scratch import scratch_root
+from ..scratch import scratch_root
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LIVE = os.environ.get("AFD_LIVE") == "1"
@@ -56,6 +60,7 @@ CROSSTALK_RATIO = 10.0 ** (-60.0 / 20.0)
 # One distinct tone per channel, in ffmpeg layout order. Every value is an even number of
 # hertz, so a 0.5 s window at 48 kHz holds a whole number of cycles of each.
 TONES: Dict[str, Tuple[int, ...]] = {
+    "mono": (440,),
     "stereo": (440, 554),
     "5.1": (440, 554, 660, 110, 880, 990),
     "5.1(side)": (440, 554, 660, 110, 1100, 1210),
@@ -385,6 +390,62 @@ class Finished:
     stderr: str
 
 
+class Terminal:
+    """An afd command running in a terminal of its own, as a user would start it."""
+
+    def __init__(self, command: Sequence[str], env: Dict[str, str], cwd: str) -> None:
+        self.what = "afd in a terminal"
+        self._master, slave = pty.openpty()
+
+        def take_terminal() -> None:
+            # The child is a session leader by now; this makes the pty its controlling
+            # terminal, so keys typed into it signal the child's foreground process group.
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        try:
+            self.process = subprocess.Popen(
+                list(command), env=env, cwd=cwd, stdin=slave, stdout=slave, stderr=slave,
+                start_new_session=True, preexec_fn=take_terminal,
+            )
+        finally:
+            os.close(slave)
+        self._chunks: List[bytes] = []
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
+
+    def _read(self) -> None:
+        while True:
+            try:
+                chunk = os.read(self._master, 65536)
+            except OSError:      # EIO: every process of the terminal is gone
+                return
+            if not chunk:
+                return
+            self._chunks.append(chunk)
+
+    def press_interrupt(self) -> None:
+        """Ctrl-C, typed into the terminal."""
+        os.write(self._master, b"\x03")
+
+    def text(self) -> str:
+        return b"".join(self._chunks).decode("utf-8", "replace")
+
+    def wait(self, timeout: float) -> int:
+        returncode = self.process.wait(timeout=timeout)
+        self._reader.join(timeout=5)
+        return returncode
+
+    def close(self) -> None:
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait(timeout=5)
+        try:
+            os.close(self._master)
+        except OSError:
+            pass
+        self._reader.join(timeout=5)
+
+
 class LiveCase(unittest.TestCase):
     """Base class: prerequisites, a server environment of the test's own, hard cleanup."""
 
@@ -504,6 +565,11 @@ class LiveCase(unittest.TestCase):
         self._procs.append(proc)
         return Running("afd " + " ".join(str(arg) for arg in args), proc, stdout_path, stderr_path)
 
+    def cli_terminal(self, args: Sequence[Any]) -> Terminal:
+        terminal = Terminal(self._afd(args), self.env, str(self.run_dir))
+        self.addCleanup(terminal.close)
+        return terminal
+
     def finish(self, running: Running, timeout: float = 120) -> Finished:
         """Wait for a background afd command and require success."""
         try:
@@ -546,7 +612,7 @@ class LiveCase(unittest.TestCase):
             proc.wait(timeout=5)
 
     def wait_for(self, predicate: Callable[[], Any], timeout: float, description: str,
-                 running: Optional[Running] = None) -> Any:
+                 running: Any = None) -> Any:
         """Poll until `predicate` holds; fail early when `running` has exited."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -554,9 +620,9 @@ class LiveCase(unittest.TestCase):
             if value:
                 return value
             if running is not None and running.process.poll() is not None:
+                said = running.text() if isinstance(running, Terminal) else tail_text(running.stderr_path)
                 self.fail("%s exited %s while waiting for %s\n%s" % (
-                    running.what, running.process.returncode, description,
-                    tail_text(running.stderr_path)))
+                    running.what, running.process.returncode, description, said))
             time.sleep(0.05)
         self.fail("timed out after %gs waiting for %s" % (timeout, description))
 
@@ -692,11 +758,21 @@ class LiveCase(unittest.TestCase):
         return any(int(item.get("source", -2)) == indexes[0]
                    for item in self.pactl_json("list", "source-outputs"))
 
-    def wait_recording(self, source: str, running: Running, timeout: float = 30) -> float:
+    def wait_recording(self, source: str, running: Any, timeout: float = 30) -> float:
         """Wait until afd's recorder is attached to `source`; return when that was seen."""
         self.wait_for(lambda: self.recorder_attached(source), timeout,
                       "a recorder on %s" % source, running)
         return time.monotonic()
+
+    def tone_levels(self, audio: Audio, frequency: float) -> List[float]:
+        """Amplitude of one tone in every channel, half a second into the program."""
+        first = self.first_active_frame(audio)
+        self.assertIsNotNone(first, "the recording is silent")
+        start = int(first) + int(0.25 * RATE)
+        count = int(0.5 * RATE)
+        self.assertGreaterEqual(audio.frames - start, count, "not enough program to measure")
+        return [_goertzel(audio.samples, audio.channels, channel, audio.rate, frequency, start, count)
+                for channel in range(audio.channels)]
 
     # -- sinks and players of the test's own ---------------------------------------------
 

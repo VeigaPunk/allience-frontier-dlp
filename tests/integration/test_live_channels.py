@@ -10,7 +10,7 @@ import shlex
 from pathlib import Path
 from typing import Optional
 
-from .support import (RATE, Audio, LiveCase, capture_args, live_only, player_command,
+from .support import (RATE, TONES, Audio, LiveCase, capture_args, live_only, player_command,
                       program_source)
 
 
@@ -105,3 +105,24 @@ class RunChannelTests(LiveCase):
 
     def test_7_1_fills_the_sink_and_drops_nothing(self) -> None:
         self.assert_channel_isolation(self.capture("7.1", None), "7.1")
+
+    def test_mono_program_comes_back_on_both_front_channels(self) -> None:
+        self.load_speakers("stereo")
+        output = self.artifacts / "mono.flac"
+        player = player_command(program_source("mono", 1.5, 2.0, 0.5), "mono", self.base, None)
+        guarded = 'test "$PULSE_SINK" = %s || exit 97; exec %s' % (
+            shlex.quote(self.capture_sink), shlex.join(player))
+        summary = self.summary(self.cli_ok(
+            ["run", "--rate", str(RATE), "--no-listen", "--codec", "flac", "-o", str(output),
+             "--json", "--", "sh", "-c", guarded]))
+
+        # The server plays a mono stream on FL and FR of the wide sink, so those two are the
+        # program's channels; keeping "mono" (FC) would keep the one channel that is silent.
+        self.assertEqual(summary["select"], "stereo")
+        self.assertTrue(any("mono" in warning for warning in summary["warnings"]),
+                        "nothing told the user why a mono program became two channels")
+        audio, _probe, manifest = self.assert_capture(output, "stereo", "exec")
+        left, right = self.tone_levels(audio, TONES["mono"][0])
+        self.assertGreater(left, 0.05)
+        self.assertAlmostEqual(left, right, delta=left * 0.001)
+        self.assertEqual(manifest["output"]["select"]["applied"], True)

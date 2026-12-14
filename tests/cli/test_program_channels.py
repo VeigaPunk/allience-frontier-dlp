@@ -8,12 +8,13 @@ lines, the JSON document and the manifest context.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import sys
 
 from afd import contracts, formats
 
-from .test_commands import RATE, _CliCase, _stream
+from .test_commands import RATE, _analysis, _CliCase, _stream
 
 SEVEN_ONE = formats.LAYOUTS["7.1"]
 
@@ -80,9 +81,30 @@ class ProgramChannelTests(_WideTapCase):
         self.assertEqual(options.select, "5.1(side)")
 
         options, _ = self.capture(
-            ["record", "--system"], [_program("mono", index=3), _program("stereo", index=4)]
+            ["record", "--system"], [_program("3.0", index=3), _program("2.1", index=4)]
         )
-        self.assertEqual(options.select, "3.0", "union of FC and FL+FR in the master's order")
+        self.assertEqual(options.select, "3.1", "union of FL+FR+FC and FL+FR+LFE in the master's order")
+
+    def test_mono_program_is_kept_as_the_two_front_channels_it_plays_on(self):
+        mono = _program("mono", channel_map=("mono",))
+        options, payload = self.capture(["record", "--system"], [mono])
+        # The server plays a mono stream on FL and FR; selecting FC would keep the one
+        # channel that is silent and be refused because of the two that are not.
+        self.assertEqual(options.select, "stereo")
+
+        options, _ = self.capture(["record", "--system"], [mono, _program("5.1", index=8)])
+        self.assertEqual(options.select, "5.1")
+
+        self.fakes.tap._streams = (mono,)
+        status, stdout, stderr = self.run_cli(["record", "--system", "-o", str(self.out_dir / "mono.flac")])
+        self.assertEqual(status, 0, stderr)
+        self.assertRegex(stdout, r"(?m)^program: +stereo .*--layout mono")
+
+    def test_streams_the_tap_reports_only_at_close_decide_too(self):
+        self.fakes.tap.late_streams = (_program("5.1", index=9),)
+        options, payload = self.capture(["record", "--system"], [_program("stereo")])
+        self.assertEqual(options.select, "5.1", "a stream that ended mid-capture was ignored")
+        self.assertEqual(len(payload["source"]["streams"]), 2)
 
     def test_run_mode_narrows_like_system_mode(self):
         self.fakes.tap.mode = "exec"
@@ -139,6 +161,23 @@ class ProgramChannelTests(_WideTapCase):
         options, _ = self.capture(["record", "--sink", "speakers", "--select", "FL+FR+LFE"], [])
         self.assertEqual(options.select, "FL+FR+LFE")
 
+    def test_select_the_capture_cannot_satisfy_is_refused_before_recording(self):
+        self.fakes.tap.mode = "isolate"
+        self.fakes.tap.channels = ("FL", "FR")
+        self.fakes.tap.spec = contracts.SampleSpec("float32le", RATE, 2)
+        out = self.out_dir / "narrow.flac"
+
+        status, stdout, stderr = self.run_cli(
+            ["record", "--app", "player", "--select", "5.1", "-o", str(out)])
+
+        self.assertEqual(status, int(contracts.Exit.USAGE))
+        self.assertEqual(stdout, "")
+        self.assertIn("5.1", stderr)
+        self.assertIn("stereo", stderr)
+        self.assertEqual(self.fakes.capture_requests, [], "recorded a capture that cannot be written")
+        self.assertEqual(self.fakes.tap.close_calls, 1, "routing was not restored")
+        self.assertEqual(list(self.out_dir.glob("afd-master-*")), [])
+
     def test_select_reaches_trim_and_is_validated(self):
         source = self.out_dir / "wide.flac"
         source.write_bytes(b"audio")
@@ -156,8 +195,46 @@ class ProgramChannelTests(_WideTapCase):
         status, stdout, stderr = self.run_cli(["record", "--system", "-o", str(self.out_dir / "human.flac")])
         self.assertEqual(status, 0, stderr)
         self.assertRegex(stdout, r"(?m)^captured: .* of 7\.1 at 48000 Hz")
-        self.assertRegex(stdout, r"(?m)^kept channels: +stereo")
-        self.assertRegex(stdout, r"(?m)^layout: +stereo declared, stereo effective")
+        self.assertRegex(stdout, r"(?m)^program: +stereo")
+        self.assertRegex(stdout, r"(?m)^format: +flac, 24-bit, stereo, 48000 Hz$")
+
+
+class ChannelTableTests(_WideTapCase):
+    """The analysis post-processing returns is of the capture; the file may hold less."""
+
+    def setUp(self):
+        super().setUp()
+        silent = contracts.ChannelStats(name="", peak_dbfs=None, rms_dbfs=None, active=False, energy_share=0.0)
+        loud = contracts.ChannelStats(name="", peak_dbfs=-6.0, rms_dbfs=-9.0, active=True, energy_share=0.5)
+        self.fakes.analysis = _analysis(
+            layout="7.1", effective_layout="stereo",
+            channels=tuple(
+                dataclasses.replace(loud if name in ("FL", "FR") else silent, name=name)
+                for name in SEVEN_ONE
+            ),
+        )
+        self.fakes.tap._streams = (_program("stereo"),)
+
+    def table(self, stdout):
+        lines = stdout.splitlines()
+        start = next(index for index, line in enumerate(lines) if line.startswith("channel "))
+        return [line.split()[0] for line in lines[start + 1:] if line[:1].isupper()]
+
+    def test_a_narrowed_file_lists_its_own_channels_and_names_the_ones_left_out(self):
+        status, stdout, stderr = self.run_cli(["record", "--system", "-o", str(self.out_dir / "a.flac")])
+        self.assertEqual(status, 0, stderr)
+        # The fake post-processing writes a stereo file, as the real one does for select=stereo.
+        self.assertEqual(self.table(stdout), ["FL", "FR"])
+        self.assertRegex(stdout, r"(?m)^left out: +FC, LFE, BL, BR, SL, SR \(no signal\)$")
+        self.assertNotIn("7.1 declared", stdout, "the file is not 7.1")
+
+    def test_a_downmix_is_not_described_as_channels_left_out(self):
+        status, stdout, stderr = self.run_cli(
+            ["record", "--system", "--downmix", "stereo", "-o", str(self.out_dir / "b.flac")])
+        self.assertEqual(status, 0, stderr)
+        self.assertNotRegex(stdout, r"(?m)^left out:")
+        self.assertRegex(stdout, r"(?m)^mixed down: +from 7\.1")
+        self.assertEqual(self.table(stdout), list(SEVEN_ONE))
 
 
 class WarningTests(_WideTapCase):
@@ -204,6 +281,33 @@ class WarningTests(_WideTapCase):
         self.assert_plain(stderr, expected)
         self.assertNotIn("afd: warning", stdout)
         self.assertTrue(stdout.startswith("captured:"))
+
+    def test_the_summary_says_why_the_recording_stopped(self):
+        status, stdout, stderr = self.run_cli(["record", "--system", "-o", str(self.out_dir / "why.flac")])
+        self.assertEqual(status, 0, stderr)
+        self.assertRegex(stdout.splitlines()[0], r"; stopped$")
+
+    def test_warnings_the_tap_collects_while_open_are_not_lost(self):
+        late = "stream 9 (game) plays at 44100 Hz but the capture sink runs at 48000 Hz"
+        self.fakes.tap.warnings = (self.TAP,)
+        self.fakes.tap.late_warnings = (late,)
+        out = self.out_dir / "late.flac"
+
+        status, stdout, stderr = self.run_cli(["record", "--system", "-o", str(out), "--json"])
+
+        self.assertEqual(status, 0, stderr)
+        self.assert_plain(stderr, [self.TAP, late])
+        self.assertEqual(json.loads(stdout)["source"]["warnings"], [self.TAP, late])
+        self.assertEqual(list(self.fakes.post_calls[0][3]["source"]["warnings"]), [self.TAP, late])
+
+    def test_late_tap_warnings_are_shown_when_the_recorder_fails(self):
+        self.fakes.tap.late_warnings = ("pactl subscribe ended",)
+        self.fakes.record_error = contracts.CaptureFailed("recorder died")
+
+        status, _, stderr = self.run_cli(["record", "--system", "-o", str(self.out_dir / "x.flac")])
+
+        self.assertEqual(status, int(contracts.Exit.CAPTURE_FAILED))
+        self.assertEqual(stderr.splitlines(), ["afd: warning: pactl subscribe ended", "afd: recorder died"])
 
     def test_a_warning_two_stages_report_is_shown_once(self):
         self.fakes.tap.warnings = (self.TAP,)

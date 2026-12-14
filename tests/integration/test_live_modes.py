@@ -8,8 +8,9 @@ stereo there too: no centre, LFE or rear channel is invented on the way. ``--sys
 from __future__ import annotations
 
 import shlex
+import shutil
 
-from .support import (RATE, LiveCase, capture_args, live_only, player_command,
+from .support import (FFMPEG, RATE, LiveCase, capture_args, live_only, player_command,
                       private_server_only, program_source)
 
 
@@ -47,6 +48,31 @@ class StereoProgramTests(LiveCase):
         audio, _probe, manifest = self.assert_capture(output, "stereo", "exec")
         self.assert_channel_isolation(audio, "stereo")
         self.assertEqual([stream["channels"] for stream in manifest["source"]["streams"]], [["FL", "FR"]])
+        self.assert_state_restored(before)
+
+    def test_run_captures_a_program_that_talks_to_pipewire_directly(self) -> None:
+        if shutil.which("pw-cat") is None:
+            self.skipTest("needs pw-cat, a player that does not use the PulseAudio protocol")
+        self.load_speakers("stereo")
+        before = self.server_state()
+        output = self.artifacts / "native.flac"
+        render = [FFMPEG, "-nostdin", "-v", "error", "-re", "-f", "lavfi",
+                  "-i", program_source("stereo", 1.5, 2.0, 0.5, amplitude=0.2),
+                  "-ar", str(RATE), "-ac", "2", "-f", "s16le", "-"]
+        play = ["pw-cat", "--playback", "--raw", "--format", "s16", "--rate", str(RATE),
+                "--channels", "2", "--channel-map", "FL,FR", "-"]
+        # Such a program ignores PULSE_SINK; without PIPEWIRE_NODE it would play to the
+        # default sink and the capture would be silent.
+        guarded = 'test "$PIPEWIRE_NODE" = %s || exit 97; %s | %s' % (
+            shlex.quote(self.capture_sink), shlex.join(render), shlex.join(play))
+        finished = self.cli_ok(
+            ["run", "--no-listen", "--codec", "flac", "-o", str(output), "--json", "--", "sh", "-c", guarded])
+        summary = self.summary(finished)
+
+        self.assertEqual(summary["command_exit_status"], 0)
+        self.assertEqual(summary["select"], "stereo")
+        audio, _probe, _manifest = self.assert_capture(output, "stereo", "exec")
+        self.assert_channel_isolation(audio, "stereo")
         self.assert_state_restored(before)
 
     def test_start_then_stop_writes_the_capture(self) -> None:

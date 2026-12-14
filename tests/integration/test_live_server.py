@@ -110,8 +110,9 @@ class ServerStateTests(LiveCase):
         self.assertIsNone(player.process.poll(), "the repair disturbed the player")
 
         # What was recorded until the kill is still there and can be finished by hand.
-        masters = sorted(Path(self.runtime_dir).glob("master-*"))
+        masters = sorted(self.artifacts.glob("afd-master-*.caf"))
         self.assertEqual(len(masters), 1, "the killed capture left no master")
+        self.assertIn(str(masters[0]), stopped.stderr, "stop did not say where the capture is")
         recovered = self.artifacts / "recovered.flac"
         self.cli_ok(["trim", masters[0], "--codec", "flac", "-o", recovered])
         self.assert_capture_file_is_stereo(recovered)

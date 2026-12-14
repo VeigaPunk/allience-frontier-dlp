@@ -15,7 +15,7 @@ from afd.cli import parse_args
 from afd.config import CONFIG_KEYS, as_bool, config_path, load_config
 from afd.contracts import TapRequest, UsageError
 
-from .scratch import scratch_root
+from ..scratch import scratch_root
 
 SCRATCH_ROOT = scratch_root("config-tests")
 
@@ -249,7 +249,6 @@ class PrecedenceTests(_ConfigTestCase):
             "AFD_SELECT=5.1\n"
             "AFD_BITS=24\n"
             "AFD_BITRATE=192k\n"
-            "AFD_FOLD=1\n"
             "AFD_SPLIT=1\n"
             "AFD_NOTIFY=0\n"
         )
@@ -261,7 +260,6 @@ class PrecedenceTests(_ConfigTestCase):
         self.assertEqual(options.select, "5.1")
         self.assertEqual(options.bits, 24)
         self.assertEqual(options.bitrate, "192k")
-        self.assertTrue(options.fold)
         self.assertTrue(options.split)
         self.assertEqual(args.config["AFD_NOTIFY"], "0")
         self.assertEqual(self.warnings, [])
