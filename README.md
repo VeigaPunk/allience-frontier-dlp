@@ -553,6 +553,11 @@ individual packages run on your own server, on null sinks they load themselves.
 | `docs/` | Contract, architecture, limitations, manifest schema. |
 | `integrations/` | Hotkey snippets. |
 
+## Agent skill
+
+The OMP/Agent Skills package for `afd` lives in [`skill/afd/SKILL.md`](skill/afd/SKILL.md).
+Validate it from the checkout with `omp skill publish ./skill/afd --dry-run`.
+
 ## License
 
 MIT © 2026 VeigaPunk
