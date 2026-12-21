@@ -10,6 +10,7 @@ import functools
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -517,6 +518,9 @@ def encode(output: Path, info: StreamInfo, start: int, end: int,
            noted: Sequence[str] = ()) -> EncodeResult:
     """Encode [start, end) of the master and verify the result by decoding it.
 
+    The file is written beside `output` under a temporary name and takes its name only once it
+    has been verified, so `output` is never a partial or unchecked file.
+
     `fold_indices` are the master positions of `target_channels` when some
     channels are left out; `reported` and `noted` are warnings and notes the
     caller already has.
@@ -626,10 +630,16 @@ def encode(output: Path, info: StreamInfo, start: int, end: int,
     # reference can require byte equality instead of hiding dither behind a
     # tolerance. It does not disable dither or change the sample rate.
     command += ["-flags:a", "+bitexact"]
-    command += ["-f", spec.muxer, "-y", str(output)]
-    result = _run(command)
+    # The suffix stays: reading the file back may go by it.
+    part = output.with_name(".afd-%d.part%s" % (os.getpid(), output.suffix))
+    command += ["-f", spec.muxer, "-y", str(part)]
+    try:
+        result = _run(command)
+    except BaseException:
+        _discard(part)
+        raise
     if result.returncode:
-        _discard(output)
+        _discard(part)
         message = _tail(result.stderr)
         if "channel layout" in message.lower() or "channel count" in message.lower():
             alternatives = _alternatives(ffmpeg, target_layout, len(target_channels), codec)
@@ -640,16 +650,17 @@ def encode(output: Path, info: StreamInfo, start: int, end: int,
 
     try:
         actual, samples = _verify(
-            ffmpeg, output, spec, codec, encoder, info, start, end,
+            ffmpeg, part, spec, codec, encoder, info, start, end,
             target_channels, rate, bits, sample_format, filter_chain, messages,
         )
-        lost = _lost_tags(output, options.tags)
+        lost = _lost_tags(part, options.tags)
         if lost:
             messages.append("a %s file does not hold the tag%s %s" % (
                 output.suffix, "" if len(lost) == 1 else "s", ", ".join(lost)))
+        os.replace(str(part), str(output))
     except BaseException:
         # A file that failed its check must not be mistaken for a capture.
-        _discard(output)
+        _discard(part)
         raise
     for message in messages:
         warnings.warn("%s: %s" % (output, message), RuntimeWarning)

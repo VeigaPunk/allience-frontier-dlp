@@ -1,13 +1,17 @@
-"""Tags written into an output, and outputs checked against their manifests."""
+"""Outputs as files: their tags, their check against the manifest, what a failure leaves."""
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 import warnings
 from pathlib import Path
+from unittest import mock
 
 from afd import contracts
 from afd.contracts import PostOptions, TargetNotFound, UsageError
@@ -71,6 +75,36 @@ class OutputTests(unittest.TestCase):
             verify(output.path)
         with self.assertRaises(TargetNotFound):
             verify(self.root / "absent.flac")
+
+    def encoder_that(self, action):
+        """An ffmpeg that does `action` once it has encoded an output."""
+        path = self.root / "ffmpeg"
+        path.write_text('#!/bin/sh\ncase " $* " in *" -y "*) "%s" "$@"; %s;; esac\nexec "%s" "$@"\n'
+                        % (shutil.which(FFMPEG), action, shutil.which(FFMPEG)), encoding="utf-8")
+        path.chmod(0o755)
+        return {"AFD_FFMPEG": str(path)}
+
+    def test_a_killed_run_leaves_no_file_under_the_name_of_the_output(self):
+        output = self.root / "out" / "take.flac"
+        script = ("import sys; from pathlib import Path; from afd.contracts import PostOptions; "
+                  "from afd.post import process; "
+                  "process(Path(sys.argv[1]), Path(sys.argv[2]), PostOptions(), {})")
+        repository = str(Path(__file__).resolve().parents[2])
+        killed = subprocess.run([sys.executable, "-c", script, str(self.master), str(output)], cwd=repository,
+                                env=dict(os.environ, **self.encoder_that("kill -9 $PPID")))
+        self.assertEqual(killed.returncode, -signal.SIGKILL)
+        self.assertNotEqual(list(output.parent.iterdir()), [])     # it was killed after encoding
+        self.assertFalse(output.exists())
+
+    def test_a_failed_encode_leaves_what_was_there(self):
+        output = self.root / "flac.flac"
+        output.write_bytes(b"an earlier take")
+        before = sorted(self.root.iterdir())
+        with mock.patch.dict(os.environ, self.encoder_that("exit 1")):
+            with self.assertRaises(contracts.CaptureFailed):
+                self.write()
+        self.assertEqual(output.read_bytes(), b"an earlier take")
+        self.assertEqual(sorted(self.root.iterdir()), sorted(before + [self.root / "ffmpeg"]))
 
 
 if __name__ == "__main__":
