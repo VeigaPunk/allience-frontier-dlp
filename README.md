@@ -78,6 +78,8 @@ afd stop                      # finish, print the file, restore the server
 ```
 
 Remove the installed copy with `./install.sh --uninstall`; your configuration is left in place.
+`--dry-run` shows what installing or removing would change, and `./install.sh --check` tells
+whether the installed copy is the one of this checkout (exit 1 when it is not).
 The installer copies files and nothing else: it never edits keybindings or desktop settings.
 You can also run from the checkout without installing (`bin/afd …`), or install the package
 with pip, for example into a virtual environment (`pip install .`).
@@ -238,6 +240,8 @@ are part of the recording.
 The default output is FLAC. Post-processing options, for `record`, `run`, `start`, `toggle` and
 `trim`:
 
+Options are written in full and given once; only `--app`, `--tag` and `-v` can be repeated.
+
 | Option | Effect |
 | --- | --- |
 | `--codec NAME` | `flac` (default), `wav`, `wavpack`, `alac`, `opus`, `aac`, `eac3`, `ac3`. |
@@ -285,7 +289,9 @@ directory the output goes to. It is uncompressed: about 1.4 GB per hour for a st
 and 5.5 GB per hour for the 7.1 sink of `--system` and `afd run`, at 48 kHz in 32-bit float.
 It is deleted after the output was written, unless `--keep-master` is given. If anything goes
 wrong after recording started — the encoder fails, the disk fills up, `afd` is killed — the
-master stays, `afd` prints where, and `afd trim` turns it into a file:
+master stays, `afd` prints where, and `afd trim` turns it into a file. The output gets its name
+only once it is complete and checked; a killed encoder leaves at most a hidden `.afd-*.part.*`
+file beside it, which can be deleted:
 
 ```sh
 afd trim afd-master-20260131-203000-1a2b3c.caf -o evening.flac
