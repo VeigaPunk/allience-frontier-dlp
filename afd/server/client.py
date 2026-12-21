@@ -84,8 +84,9 @@ class PulseClient:
         return parse_info_text(self.run(("info",)))
 
     def sinks(self) -> Tuple[Sink, ...]:
-        info = self.info()
-        default = info.get("default_sink", "")
+        return self._list_sinks(self.default_sink())
+
+    def _list_sinks(self, default: str) -> Tuple[Sink, ...]:
         if self.json_supported:
             return parse_sinks_json(self.run(("-f", "json", "list", "sinks")), default)
         return parse_sinks_text(self.run(("list", "sinks")), default)
@@ -102,7 +103,7 @@ class PulseClient:
         # A stream exists before the server has connected it to a sink (pactl then prints the
         # invalid index 4294967295), and a sink can vanish between the two listings. Either
         # way the stream has no sink that could be named: its `sink_name` is "".
-        by_index = {str(sink.index): sink.name for sink in self.sinks()}
+        by_index = {str(sink.index): sink.name for sink in self._list_sinks("")}
         return tuple(replace(stream, sink_name=by_index.get(stream.sink_name, "")) for stream in found)
 
     def default_sink(self) -> str:

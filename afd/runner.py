@@ -48,6 +48,9 @@ CODEC_SUFFIXES = {
     "ac3": ".ac3",
 }
 
+# Raw elementary streams: nothing in them can hold a tag.
+UNTAGGED_CODECS = ("eac3", "ac3")
+
 # Modes whose capture sink is created before the program's shape is known. Without a pinned
 # layout that sink is wider than most programs, so the master carries channels nothing played.
 _WIDE_SINK_MODES = ("system", "exec")

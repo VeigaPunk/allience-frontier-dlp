@@ -96,6 +96,7 @@ removes installed files and leaves configuration in place.
 | `afd devices` | List sinks and playback streams with layouts and volume/mute state. |
 | `afd doctor` | Check tools, capture backends, and the audio server; exit 5 if a required dependency is missing or the server is unreachable. |
 | `afd analyze FILE [--threshold DB]` | Report channel distribution, loudness, silence, sections, and duplicate channels for any audio file ffmpeg can read. |
+| `afd verify FILE...` | Check outputs against the size and SHA-256 in their manifests; exit 1 when one differs, 6 when a file or manifest is missing. `--json` returns `files` (`path`, `ok`, `problems`). |
 | `afd trim FILE [-o OUT] [POST OPTIONS]` | Trim, select, fold, downmix, or re-encode an existing file (including a kept master). |
 
 ### Targets (choose one mode per capture)
@@ -144,6 +145,7 @@ target as a whole; `afd run` ignores configured targets.
 | `--select LAYOUT` | Keep only this layout's channels, unmixed. The layout must be channels the recording has. If an omitted channel carries signal, `afd` keeps the full layout and warns. |
 | `--fold` | Drop channels that stayed silent. |
 | `--downmix LAYOUT` | Mix down to this layout; the only option that mixes channels. |
+| `--tag NAME=VALUE` | Write a tag (`title`, `artist`, ...) into the file; repeatable. Refused for `ac3`/`eac3`; a tag the container drops gives a warning. |
 | `--no-manifest` | Do not write the JSON manifest. |
 
 `--select`, `--fold`, and `--downmix` are mutually exclusive. `--split` requires trimming.
@@ -216,7 +218,7 @@ Keys (config file or environment): `AFD_SINK`, `AFD_APP`, `AFD_SYSTEM`, `AFD_LAY
 `AFD_RATE`, `AFD_NO_LISTEN`, `AFD_LISTEN_SINK`, `AFD_NO_FOLLOW`, `AFD_WAIT`, `AFD_BACKEND`,
 `AFD_DURATION`, `AFD_STOP_AFTER_SILENCE`, `AFD_THRESHOLD`, `AFD_NO_TRIM`, `AFD_MIN_SILENCE`,
 `AFD_PAD`, `AFD_SPLIT`, `AFD_GAP`, `AFD_CODEC`, `AFD_BITS`, `AFD_BITRATE`, `AFD_SELECT`,
-`AFD_FOLD`, `AFD_DOWNMIX`, `AFD_NO_MANIFEST`, `AFD_OUTPUT`, `AFD_KEEP_MASTER`, `AFD_NOTIFY`.
+`AFD_FOLD`, `AFD_DOWNMIX`, `AFD_NO_MANIFEST`, `AFD_TAG`, `AFD_OUTPUT`, `AFD_KEEP_MASTER`, `AFD_NOTIFY`.
 Booleans accept `1/0`, `yes/no`, `true/false`, `on/off`. `AFD_NOTIFY=0` disables desktop
 notifications. `AFD_OUTPUT` also applies to `afd trim` when `-o` is omitted.
 

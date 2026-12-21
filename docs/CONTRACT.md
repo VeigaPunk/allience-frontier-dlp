@@ -93,6 +93,7 @@ def record(request: CaptureRequest, stop: threading.Event,
 def analyze(path: Path, threshold_db: float = -80.0) -> Analysis
 def process(master: Path, out: Path, options: PostOptions,
             context: Mapping[str, Any]) -> List[Output]
+def verify(path: Path) -> List[str]
 ```
 
 - `process` reads any file ffmpeg can read. `out` is the output path; a missing suffix is filled
@@ -108,6 +109,10 @@ def process(master: Path, out: Path, options: PostOptions,
   from its own program range.
 - When `process` fails it removes the audio files it wrote, so no file is left without a
   manifest.
+- `tags` are written into the file. A container that cannot hold any refuses them; one that
+  drops a tag gives a warning naming it.
+- `verify` compares an output with the size and SHA-256 in its manifest and returns what
+  differs. It raises `TargetNotFound` when the file or its manifest is missing.
 - `analyze` and `process` raise `TargetNotFound` for a missing path or a file without a
   decodable audio stream.
 - The manifest separates `output.warnings` (something deviates from what was asked, or signal
@@ -127,6 +132,7 @@ afd status [--json]                         active | inactive | stale
 afd doctor                                  toolchain, audio server, what is missing
 afd devices [--json]                        sinks and playback streams with their layouts
 afd analyze FILE [--json]                   channel distribution, loudness, silence
+afd verify FILE… [--json]                   check outputs against their manifests
 afd trim FILE [-o OUT] [POST OPTIONS]       post-process an existing audio file
 
 TARGET   --sink NAME   monitor that sink (default: the default sink)

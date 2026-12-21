@@ -40,7 +40,8 @@ each other. They meet in the command-line layer, which imports them at the point
 `afd --help`, option parsing and the configuration work without any of them.
 
 `afd.contracts` holds every type that crosses a package boundary, the error classes with their
-exit codes, and three lookups: `runtime_dir()`, `capture_sink_name()` and `tool()`.
+exit codes, and four lookups: `runtime_dir()`, `capture_sink_name()`, `process_start()` and
+`tool()`.
 `afd.formats` holds the PulseAudio ↔ ffmpeg channel tables, the layout table, the sample
 formats, and `ffmpeg_pulse_is_faithful()`, which says whether ffmpeg's pulse input can record a
 given layout unmixed and label it correctly.
@@ -91,6 +92,8 @@ given layout unmixed and label it correctly.
 
 **`afd.post`** turns a master, or any audio file, into the output.
 
+- A master is read as the raw PCM behind its CAF header (`afd.post.pcm`), several times faster
+  than through ffmpeg's CAF demuxer. Any other file is demuxed as usual.
 - One survey of the file finds the program sections sample by sample; trimming cuts at sample
   indexes, never at container timestamps.
 - `select` and `fold` extract channels in the master's order, `downmix` is the only mix. A
@@ -99,7 +102,7 @@ given layout unmixed and label it correctly.
   cannot hold is refused, not remixed. Lossless outputs are decoded again and compared with
   the source range sample for sample.
 - The analysis — per-channel peak, RMS, activity and energy share, effective layout, duplicated
-  channels, loudness, sections — is returned with each output and written into the manifest
+  channels, loudness, sections — skips channels the survey found digitally silent, is returned with each output and written into the manifest
   ([`MANIFEST.md`](MANIFEST.md)). Conversions are reported as `RuntimeWarning`s and in the
   manifest.
 

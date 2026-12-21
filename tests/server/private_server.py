@@ -27,8 +27,11 @@ from tests.scratch import scratch_root
 
 SERVER_MODE = os.environ.get("AFD_LIVE_SERVER") or "private"
 
-# WirePlumber 0.5 reads the profile, 0.4 the Lua settings; each ignores the other's file.
-_NO_HARDWARE = {
+# WirePlumber 0.5 reads the profile, 0.4 the Lua settings; each ignores the other's file. The
+# Lua files run in name order, so these must sort before the stock 90-enable-all.lua that acts
+# on them. 0.4 also exits when a module it loads finds no session bus: the two that need one
+# (device reservation, the Flatpak portal) are switched off.
+NO_HARDWARE = {
     "wireplumber.conf.d/90-no-hardware.conf": """\
 wireplumber.profiles = {
   main = {
@@ -38,12 +41,17 @@ wireplumber.profiles = {
   }
 }
 """,
-    "main.lua.d/90-no-hardware.lua": """\
+    "main.lua.d/80-no-hardware.lua": """\
 alsa_monitor.enabled = false
 v4l2_monitor.enabled = false
 libcamera_monitor.enabled = false
+alsa_monitor.properties["alsa.reserve"] = false
+default_access.properties["enable-flatpak-portal"] = false
 """,
-    "bluetooth.lua.d/90-no-hardware.lua": "bluez_monitor.enabled = false\n",
+    "bluetooth.lua.d/80-no-hardware.lua": """\
+bluez_monitor.enabled = false
+bluez_midi_monitor.enabled = false
+""",
 }
 # Variables that would point a client at the desktop's server past the private one.
 _FOREIGN = ("PIPEWIRE_REMOTE", "PULSE_SINK", "PULSE_SOURCE", "PULSE_COOKIE", "PULSE_CONFIG")
@@ -100,7 +108,7 @@ class PrivateServer:
             raise unittest.SkipTest("scratch path too long for a unix socket: %s" % socket_path)
         for name in ("rt", "home", "state", "cache"):
             (self.root / name).mkdir(mode=0o700, parents=True, exist_ok=True)
-        for name, text in _NO_HARDWARE.items():
+        for name, text in NO_HARDWARE.items():
             path = self.root / "config" / "wireplumber" / name
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             path.write_text(text, encoding="ascii")

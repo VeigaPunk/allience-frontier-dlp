@@ -31,6 +31,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import combinations_with_replacement
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -45,6 +46,7 @@ from ..contracts import (
     tool,
 )
 from ..formats import FFMPEG_DEFAULT_LAYOUT, layout_channels, layout_name
+from .pcm import raw_input_options
 
 # Floating point slack for "this run is at least this many samples" comparisons.
 # Durations such as 0.2 s do not convert exactly through binary floating point
@@ -65,7 +67,6 @@ _BLOCK_FRAMES = 4096
 # stream of its graph. Eight is the widest channel count every ffmpeg names.
 _RANGE_BATCH = 16
 _PRODUCT_GROUP = 8
-_PRODUCT_LAYOUT = FFMPEG_DEFAULT_LAYOUT[_PRODUCT_GROUP]
 _SUM_FILTERS = ("amultiply", "aintegral", "pan", "concat")
 
 # Two nonsilent channels are duplicates when the residual after the optimal
@@ -90,6 +91,8 @@ _FLOAT_FORMATS = ("flt", "dbl")
 # as binary64.
 _SINGLE_PRECISION = ("u8", "s16", "flt")
 
+_UNNAMED_LAYOUT = re.compile(r"\d+ channels \(([^)]*)\)$")
+
 _INFINITY = float("inf")
 _ABOVE_FULL_SCALE = (1.0).__lt__
 _IS_ZERO = (0.0).__eq__
@@ -99,6 +102,10 @@ _NUMBER = r"(-?(?:\d+(?:\.\d*)?|\.\d+)|[-+]?inf|nan)"
 
 # (peak per channel, samples over full scale, zero-pattern labels or None)
 _Stats = Tuple[List[float], int, Optional[Tuple[int, ...]]]
+
+# Sum of the product of two channels over a range, by channel positions; (c, c)
+# is the energy of c. Pairs with a digitally silent channel are left out.
+_Sums = Dict[Tuple[int, int], float]
 
 
 @dataclass(frozen=True)
@@ -111,6 +118,11 @@ class StreamInfo:
     bits: int
     is_float: bool
     declared_frames: Optional[int]
+    input_options: Tuple[str, ...] = ()    # what ffmpeg is told to read `path` with
+
+    @property
+    def input(self) -> Tuple[str, ...]:
+        return self.input_options + ("-i", str(self.path))
 
 
 @dataclass(frozen=True)
@@ -194,6 +206,7 @@ def probe(path: Path, demuxer: Optional[str] = None) -> StreamInfo:
         bits=bits,
         is_float=is_float,
         declared_frames=declared,
+        input_options=raw_input_options(tool("ffmpeg"), path, rate, count, layout),
     )
 
 
@@ -213,9 +226,8 @@ def survey(
     threshold, min_silence, split_gap = _check_request(
         threshold_db, min_silence_s, split_gap_s, start_sample, end_sample
     )
-    source = Path(path)
     if info is None:
-        info = probe(source)
+        info = probe(path)
     linear = 10.0 ** (threshold / 20.0)
     wide = info.sample_fmt.rstrip("p").lower() not in _SINGLE_PRECISION
     raw_format = "f64le" if wide else "f32le"
@@ -231,7 +243,7 @@ def survey(
         "-hide_banner",
         "-nostats",
         "-loglevel", "error",
-        "-i", str(source),
+        *info.input,
         "-map", "0:a:0",
         "-af", _trim_filter(start_sample, end_sample),
         "-f", raw_format,
@@ -390,16 +402,23 @@ class Survey:
         audible = [
             (self._offset + begin, self._offset + end) for begin, end in ranges if end > begin
         ]
+        # The survey already knows which channels are digital silence. The sink of a system or
+        # `run` capture is mostly that, so neither measurement spends time on them.
+        peaks = [self._table.reduce(span)[0] for span in spans]
+        sounding = [
+            channel for channel in range(len(self.info.channels))
+            if any(row[channel] > 0.0 for row in peaks)
+        ]
         if not audible:
-            sums = []  # type: List[List[float]]
+            sums = []  # type: List[_Sums]
             meters = []  # type: List[Loudness]
         elif loudness is not None:
-            sums = _measure_sums(self.info, audible)
+            sums = _measure_sums(self.info, audible, sounding)
             meters = list(loudness)
         else:
             with ThreadPoolExecutor(max_workers=1) as pool:
-                meter = pool.submit(_measure_loudness, self.info, audible)
-                sums = _measure_sums(self.info, audible)
+                meter = pool.submit(_measure_loudness, self.info, audible, sounding)
+                sums = _measure_sums(self.info, audible, sounding)
                 meters = meter.result()
         measured = iter(zip(sums, meters))
         results = []
@@ -407,7 +426,7 @@ class Survey:
             if end > begin:
                 products, level = next(measured)
             else:
-                products, level = None, Loudness(None, None, None)
+                products, level = {}, Loudness(None, None, None)
             results.append(self._describe(begin, end, span, products, level))
         return results
 
@@ -416,24 +435,16 @@ class Survey:
         begin: int,
         end: int,
         span: Tuple[int, int],
-        products: Optional[Sequence[float]],
+        products: "_Sums",
         loudness: Loudness,
     ) -> Scan:
         info = self.info
-        count = len(info.channels)
         frames = end - begin
         peaks, over_full_scale, mismatched = self._table.reduce(span)
-        energies = [0.0] * count
-        cross = {}  # type: Dict[Tuple[int, int], float]
-        if products is not None:
-            for value, (left, right) in zip(products, _pairs(count)):
-                if left == right:
-                    energies[left] = value
-                else:
-                    cross[(left, right)] = value
-        total_energy = sum(energies)
-        if total_energy < 0.0:
-            total_energy = 0.0
+        energies = [
+            products.get((channel, channel), 0.0) for channel in range(len(info.channels))
+        ]
+        total_energy = max(0.0, sum(energies))
         channels = []
         for index, name in enumerate(info.channels):
             peak = peaks[index]
@@ -480,7 +491,7 @@ class Survey:
             trailing_silence_s=trailing,
             sections=tuple((first / info.rate, last / info.rate) for first, last in sections),
             duplicates=_duplicates(
-                info.channels, peaks, energies, cross, mismatched, frames,
+                info.channels, peaks, energies, products, mismatched, frames,
                 _quantization_step(info),
             ),
         )
@@ -751,7 +762,7 @@ def _duplicates(
     names: Sequence[str],
     peaks: Sequence[float],
     energies: Sequence[float],
-    cross: Dict[Tuple[int, int], float],
+    products: "_Sums",
     mismatched: Set[Tuple[int, int]],
     frames: int,
     quantization: float,
@@ -765,7 +776,7 @@ def _duplicates(
                 continue
             if (left, right) in mismatched:
                 continue
-            product = cross[(left, right)]
+            product = products[(left, right)]
             if product <= 0.0:
                 continue
             gain = product / energies[left]
@@ -799,18 +810,29 @@ def _trim_filter(start_sample: int, end_sample: Optional[int]) -> str:
         trimmed = "atrim=start_sample=%d" % start_sample
     else:
         trimmed = "atrim=start_sample=%d:end_sample=%d" % (start_sample, end_sample)
-    return trimmed + ",asetpts=N/SR/TB"
-
-
-def _pairs(channels: int) -> List[Tuple[int, int]]:
-    """Channel pairs whose products are summed; (c, c) is the energy of c."""
-    return [(left, right) for left in range(channels) for right in range(left, channels)]
+    # A wide float CAF arrives in packets of 128 frames; whole blocks spare
+    # everything behind the cut the cost of handling each of them.
+    return trimmed + ",asetpts=N/SR/TB,asetnsamples=n=%d:p=0" % _BLOCK_FRAMES
 
 
 def _measure_loudness(
-    info: StreamInfo, ranges: Sequence[Tuple[int, Optional[int]]]
+    info: StreamInfo,
+    ranges: Sequence[Tuple[int, Optional[int]]],
+    sounding: Sequence[int] = (),
 ) -> List[Loudness]:
-    """EBU R128 loudness of each absolute range; one meter per range."""
+    """EBU R128 loudness of each absolute range; one meter per range.
+
+    `sounding` are the positions of the channels that are not digital silence,
+    when that is known. A meter that gets only those, under their own names,
+    weighs them the same and reads the same.
+    """
+    meter = "ebur128=peak=true"
+    if 0 < len(sounding) < len(info.channels):
+        meter = "pan=%s|%s,%s" % (
+            layout_name([info.channels[channel] for channel in sounding]),
+            "|".join("c%d=c%d" % item for item in enumerate(sounding)),
+            meter,
+        )
     results = []  # type: List[Loudness]
     for first in range(0, len(ranges), _RANGE_BATCH):
         batch = ranges[first:first + _RANGE_BATCH]
@@ -821,14 +843,14 @@ def _measure_loudness(
             "-hide_banner",
             "-nostats",
             "-loglevel", "info",
-            "-i", str(info.path),
+            *info.input,
             "-filter_complex",
         ]
         maps = []
         for index, (begin, end) in enumerate(batch):
             parts.append(
-                "%s%s,ebur128=peak=true[l%d]"
-                % (_range_input(index, len(batch)), _trim_filter(begin, end), index)
+                "%s%s,%s[l%d]"
+                % (_range_input(index, len(batch)), _trim_filter(begin, end), meter, index)
             )
             maps += ["-map", "[l%d]" % index]
         _, stderr = _run(args + [";".join(parts)] + maps + ["-f", "null", "-"])
@@ -836,25 +858,29 @@ def _measure_loudness(
         if parsed is None:
             # Summaries that do not say which meter wrote them cannot be told
             # apart, so each range gets a process of its own.
-            parsed = [_measure_loudness(info, [item])[0] for item in batch]
+            parsed = [_measure_loudness(info, [item], sounding)[0] for item in batch]
         results.extend(parsed)
     return results
 
 
 def _measure_sums(
-    info: StreamInfo, ranges: Sequence[Tuple[int, int]]
-) -> List[List[float]]:
-    """Sum of every channel product of `_pairs`, over each absolute range."""
+    info: StreamInfo, ranges: Sequence[Tuple[int, int]], sounding: Sequence[int]
+) -> List[_Sums]:
+    """Products of the `sounding` channels summed over each absolute range."""
     ffmpeg = tool("ffmpeg")
-    pairs = _pairs(len(info.channels))
+    pairs = list(combinations_with_replacement(sounding, 2))
+    if not pairs:
+        return [{} for _ in ranges]
     if not _has_sum_filters(ffmpeg):
         return _python_sums(info, ranges, pairs)
     groups = [
         pairs[first:first + _PRODUCT_GROUP]
         for first in range(0, len(pairs), _PRODUCT_GROUP)
     ]
-    slots = len(groups) * _PRODUCT_GROUP
-    results = []  # type: List[List[float]]
+    # The streams of all groups are joined, so they share one width.
+    width = len(groups[0])
+    slots = len(groups) * width
+    results = []  # type: List[_Sums]
     for first in range(0, len(ranges), _RANGE_BATCH):
         batch = ranges[first:first + _RANGE_BATCH]
         args = [
@@ -863,7 +889,7 @@ def _measure_sums(
             "-hide_banner",
             "-nostats",
             "-loglevel", "error",
-            "-i", str(info.path),
+            *info.input,
             "-filter_complex", _sums_graph(batch, groups),
             "-map", "[sums]",
             "-c:a", "pcm_f64le",
@@ -880,12 +906,8 @@ def _measure_sums(
         values = struct.unpack("<%dd" % (slots * len(batch)), stdout)
         for index in range(len(batch)):
             row = values[index * slots:(index + 1) * slots]
-            # Each group is padded to a full stream; the padding sits at its end.
-            results.append([
-                row[group * _PRODUCT_GROUP + slot]
-                for group, members in enumerate(groups)
-                for slot in range(len(members))
-            ])
+            # Only the last group is padded, so the padding follows the last pair.
+            results.append(dict(zip(pairs, row)))
     return results
 
 
@@ -908,6 +930,7 @@ def _sums_graph(
     integrated, and cut down to its last sample, which is the sum. The sums
     leave as one stream "[sums]": range by range, group by group.
     """
+    width = len(groups[0])
     parts = _fan_out(len(ranges))
     sums = []
     for index, (begin, end) in enumerate(ranges):
@@ -920,14 +943,14 @@ def _sums_graph(
                2 * len(groups), taps)
         )
         for group, members in enumerate(groups):
-            padded = list(members) + [(0, 0)] * (_PRODUCT_GROUP - len(members))
+            padded = list(members) + [members[0]] * (width - len(members))
             for tap, side in (("a", 0), ("b", 1)):
                 routes = "|".join(
                     "c%d=c%d" % (slot, pair[side]) for slot, pair in enumerate(padded)
                 )
                 parts.append(
                     "[%s%d_%d]pan=%s|%s[%sx%d_%d]"
-                    % (tap, index, group, _PRODUCT_LAYOUT, routes, tap, index, group)
+                    % (tap, index, group, FFMPEG_DEFAULT_LAYOUT[width], routes, tap, index, group)
                 )
             parts.append(
                 "[ax%d_%d][bx%d_%d]amultiply,aintegral,atrim=start_sample=%d[s%d_%d]"
@@ -962,8 +985,8 @@ def _has_sum_filters(ffmpeg: str) -> bool:
 
 def _python_sums(
     info: StreamInfo, ranges: Sequence[Tuple[int, int]], pairs: Sequence[Tuple[int, int]]
-) -> List[List[float]]:
-    """The sums of `_measure_graph` for an ffmpeg without the filters it needs."""
+) -> List[_Sums]:
+    """The sums of `_measure_sums` for an ffmpeg without the filters it needs."""
     channels = len(info.channels)
     frame_bytes = 8 * channels
     origin = min(begin for begin, _ in ranges)
@@ -998,7 +1021,7 @@ def _python_sums(
         "-hide_banner",
         "-nostats",
         "-loglevel", "error",
-        "-i", str(info.path),
+        *info.input,
         "-map", "0:a:0",
         "-af", _trim_filter(origin, max(end for _, end in ranges)),
         "-f", "f64le",
@@ -1011,7 +1034,7 @@ def _python_sums(
             "ffmpeg returned a truncated PCM stream (%d trailing bytes): %s"
             % (len(state["carry"]), _stderr_text(stderr) or "no diagnostic output")
         )
-    return totals
+    return [dict(zip(pairs, row)) for row in totals]
 
 
 _LOUDNESS_SUMMARY = re.compile(r"(?:\[Parsed_ebur128_(\d+)[^\]\n]*\][ \t]*)?Summary:")
@@ -1108,8 +1131,10 @@ def _stream_layout(
     declared: object, count: int, path: Path
 ) -> Tuple[Tuple[str, ...], str]:
     if isinstance(declared, str) and declared:
+        # ffprobe spells a layout without a name "4 channels (FL+FR+LFE+BC)".
+        unnamed = _UNNAMED_LAYOUT.match(declared)
         try:
-            channels = layout_channels(declared)
+            channels = layout_channels(unnamed.group(1) if unnamed else declared)
         except ValueError:
             channels = ()
         if len(channels) == count:

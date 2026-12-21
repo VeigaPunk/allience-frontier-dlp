@@ -45,6 +45,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from afd import contracts, formats
 
 from ..scratch import scratch_root
+from ..server.private_server import NO_HARDWARE
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LIVE = os.environ.get("AFD_LIVE") == "1"
@@ -74,26 +75,6 @@ def live_only(obj: Any) -> Any:
 
 
 # --- the private audio server ---------------------------------------------------------------
-
-# WirePlumber 0.5 reads the profile, 0.4 the Lua settings; each ignores the other's file.
-_NO_HARDWARE = {
-    "wireplumber.conf.d/90-no-hardware.conf": """\
-wireplumber.profiles = {
-  main = {
-    hardware.audio = disabled
-    hardware.bluetooth = disabled
-    hardware.video-capture = disabled
-  }
-}
-""",
-    "main.lua.d/90-no-hardware.lua": """\
-alsa_monitor.enabled = false
-v4l2_monitor.enabled = false
-libcamera_monitor.enabled = false
-""",
-    "bluetooth.lua.d/90-no-hardware.lua": "bluez_monitor.enabled = false\n",
-}
-
 
 def _stop_with_parent() -> None:
     # PR_SET_PDEATHSIG: a test run killed outright must not leave its daemons behind.
@@ -143,7 +124,7 @@ class PrivateServer:
             raise unittest.SkipTest("scratch path too long for a unix socket: %s" % socket_path)
         for path in (self.runtime, self.home, self.root / "state", self.root / "cache"):
             path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for name, text in _NO_HARDWARE.items():
+        for name, text in NO_HARDWARE.items():
             path = self.config / "wireplumber" / name
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             path.write_text(text, encoding="ascii")

@@ -183,10 +183,10 @@ def _route_warnings(
 
 def _select_sink(client: PulseClient, name: Optional[str]) -> Sink:
     sinks = client.sinks()
-    wanted = name or client.default_sink()
     for sink in sinks:
-        if sink.name == wanted:
+        if sink.name == name if name else sink.is_default:
             return sink
+    wanted = name or client.default_sink()
     if wanted:
         raise TargetNotFound("audio sink %r does not exist; run 'afd devices' to list sinks" % wanted)
     raise TargetNotFound("the audio server has no default sink; specify --sink explicitly")

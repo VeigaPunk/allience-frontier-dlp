@@ -140,6 +140,7 @@ fi
 
 stage=
 tmp_launcher=
+previous=
 installed_libdir=0
 cleanup() {
   local rc=$?
@@ -148,6 +149,11 @@ cleanup() {
   [[ -n $tmp_launcher ]] && rm -f -- "$tmp_launcher"
   if ((rc != 0 && installed_libdir)); then
     rm -rf -- "$libdir"
+  fi
+  if [[ -n $previous ]]; then
+    # A failed upgrade leaves the installation it found.
+    [[ ! -d $previous/afd || -e $libdir ]] || mv -- "$previous/afd" "$libdir"
+    rmdir -- "$previous" 2>/dev/null || warn "the previous package copy is in $previous"
   fi
   exit "$rc"
 }
@@ -190,7 +196,8 @@ EOF
 chmod 755 "$tmp_launcher"
 
 if [[ -e $libdir || -L $libdir ]]; then
-  rm -rf -- "$libdir"
+  previous=$(mktemp -d -- "$prefix/lib/.afd-previous.XXXXXX")
+  mv -- "$libdir" "$previous/afd"
 fi
 mv -- "$stage" "$libdir"
 stage=
@@ -198,6 +205,7 @@ installed_libdir=1
 mv -f -- "$tmp_launcher" "$target"
 tmp_launcher=
 trap - EXIT
+[[ -z $previous ]] || rm -rf -- "$previous"
 
 printf 'installed %s\n' "$target"
 printf 'package:   %s\n' "$libdir"

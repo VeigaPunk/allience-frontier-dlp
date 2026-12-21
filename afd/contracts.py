@@ -70,6 +70,22 @@ def capture_sink_name() -> str:
     return os.environ.get("AFD_SINK_NAME") or "afd_sink"
 
 
+def process_start(pid: int, proc_root: Path = Path("/proc")) -> Optional[str]:
+    """Start time of a Linux process, None when it is gone or a zombie.
+
+    A pid is reused, a pid together with its start time is not.
+    """
+    try:
+        data = (proc_root / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    # The command name, in parentheses, may itself hold spaces and parentheses.
+    fields = data[data.rfind(") ") + 2:].split() if ") " in data else []
+    if len(fields) < 20 or fields[0] in ("Z", "X", "x"):
+        return None
+    return fields[19]
+
+
 def tool(name: str) -> str:
     """Executable for an external tool: $AFD_<NAME> (AFD_FFMPEG, AFD_PW_RECORD, …), else `name`."""
     return os.environ.get("AFD_" + name.upper().replace("-", "_")) or name
@@ -225,6 +241,7 @@ class PostOptions:
     fold: bool = False                 # drop channels that stayed silent
     downmix: Optional[str] = None      # mix down to this layout
     manifest: bool = True
+    tags: Tuple[Tuple[str, str], ...] = ()   # metadata written into the file, as (name, value)
 
 
 @dataclass(frozen=True)
