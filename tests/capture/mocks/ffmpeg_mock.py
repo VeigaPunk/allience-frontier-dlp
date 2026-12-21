@@ -21,8 +21,11 @@ def _state_path(name):
 
 
 def _write(name, value):
-    with open(_state_path(name), "w", encoding="utf-8") as handle:
+    # Renamed into place: a test polls for these files and must never read half of one.
+    path = _state_path(name)
+    with open(path + ".tmp", "w", encoding="utf-8") as handle:
         json.dump(value, handle)
+    os.replace(path + ".tmp", path)
 
 
 def _append(name, value):
@@ -114,6 +117,7 @@ def _record(argv):
     tail = os.environ.get("MOCK_FFMPEG_PARTIAL_FRAME_BYTES")
     if tail:
         os.write(1, b"\x7f" * int(tail))
+    _write("ffmpeg.ready.json", True)
 
     if mode == "exit":
         for line in _json_env("MOCK_FFMPEG_ERROR_LINES"):

@@ -218,6 +218,16 @@ class InterruptedWriterTests(RealRecorderCase):
         source = self.signal_file("long.raw", "float32le", channels, seconds)
         return source, channels, RATE * len(channels) * 4
 
+    def wait_for_audio(self, channels, seconds):
+        """Return once the master holds that much audio, however slowly the pipeline started."""
+        master = self.tools.master()
+        wanted = int(seconds * RATE) * len(channels) * 4 + 4096      # and the header
+        deadline = time.monotonic() + 30.0
+        while not master.exists() or master.stat().st_size < wanted:
+            if time.monotonic() >= deadline:
+                self.fail("the master did not reach %.2f s of audio" % seconds)
+            time.sleep(0.01)
+
     def children(self):
         """pids of the ffmpeg processes started by this test process."""
         found = []
@@ -258,7 +268,7 @@ class InterruptedWriterTests(RealRecorderCase):
         )
         thread.start()
         try:
-            time.sleep(1.0)
+            self.wait_for_audio(channels, 0.5)
             # What a reader finds if afd and its recorder vanish at this very moment.
             snapshot = self.tools.root / "snapshot.caf"
             shutil.copyfile(str(self.tools.master()), str(snapshot))
@@ -282,7 +292,7 @@ class InterruptedWriterTests(RealRecorderCase):
 
         thread = threading.Thread(target=body)
         thread.start()
-        time.sleep(1.0)
+        self.wait_for_audio(channels, 0.5)
         recorders = self.children()
         self.assertEqual(len(recorders), 1)
         os.kill(recorders[0], signal.SIGKILL)
@@ -297,17 +307,24 @@ class InterruptedWriterTests(RealRecorderCase):
         self.assertEqual(self.children(), [])
 
     def test_stop_event_keeps_everything_the_producer_delivered(self):
-        source, channels, pace = self.paced(3.0)
+        source, channels, pace = self.paced()
         stop = threading.Event()
-        timer = threading.Timer(1.0, stop.set)
-        timer.start()
+
+        def stop_when_recording():
+            try:
+                self.wait_for_audio(channels, 0.6)
+            finally:
+                stop.set()
+
+        watcher = threading.Thread(target=stop_when_recording)
+        watcher.start()
         result = self.record(source, "float32le", channels, pace=pace, stop=stop)
-        timer.cancel()
+        watcher.join()
         self.assertEqual(result.stop_reason, "stop-event")
         self.assertEqual(result.warnings, ())
         master = support.Caf(self.tools.master())
         self.assertGreater(master.frames, RATE // 2)
-        self.assertLess(master.frames, 2 * RATE)
+        self.assertLess(master.frames, 20 * RATE)       # it ended by the stop, not with its input
         self.assertEqual(result.duration_s, master.frames / float(RATE))
         self.assertTrue(master.samples == source.read_bytes()[:len(master.samples)])
 
