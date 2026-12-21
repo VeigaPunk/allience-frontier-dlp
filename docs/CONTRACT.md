@@ -135,6 +135,9 @@ afd analyze FILE [--json]                   channel distribution, loudness, sile
 afd verify FILE… [--json]                   check outputs against their manifests
 afd trim FILE [-o OUT] [POST OPTIONS]       post-process an existing audio file
 
+Options are spelled in full. Only --app, --tag and -v may be repeated; any other option given
+twice is a usage error.
+
 TARGET   --sink NAME   monitor that sink (default: the default sink)
          --app SEL     isolate the matching streams (repeatable)
          --system      capture everything by taking over the default sink
