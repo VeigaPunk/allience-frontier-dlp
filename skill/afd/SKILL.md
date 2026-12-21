@@ -65,7 +65,8 @@ cd allience-frontier-dlp
 ```
 
 Ensure `~/.local/bin` is on `PATH` when invoking `afd` by name. `./install.sh --uninstall`
-removes installed files and leaves configuration in place.
+removes installed files and leaves configuration in place; `--dry-run` shows what either would
+change, and `./install.sh --check` exits 1 when the installed copy differs from the checkout.
 
 3. Requirements reported by `afd doctor`:
 
