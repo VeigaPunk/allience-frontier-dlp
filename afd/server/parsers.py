@@ -29,6 +29,9 @@ _SPEC_RE = re.compile(r"^\s*(\S+)\s+(\d+)\s*ch\s+(\d+)\s*Hz\s*$")
 _PERCENT_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*%")
 _VOLUME_PERCENT_RE = re.compile(r"/\s*(-?\d+(?:\.\d+)?)\s*%")
 
+_ESCAPES = {"\\": "\\", '"': '"', "n": "\n", "t": "\t", "r": "\r"}
+_ESCAPE_RE = re.compile(r'\\([\\"ntr])')
+
 
 # --- info -----------------------------------------------------------------------------------
 
@@ -447,32 +450,4 @@ def _ends_property(
 
 def _unescape_property(raw: str) -> str:
     """Decode ``\\"``, ``\\\\``, ``\\n``, ``\\t`` and ``\\r`` in a property value."""
-    result = []
-    position = 0
-    while position < len(raw):
-        character = raw[position]
-        if character == "\\" and position + 1 < len(raw):
-            escaped = raw[position + 1]
-            if escaped == "\\":
-                result.append("\\")
-                position += 2
-                continue
-            if escaped == '"':
-                result.append('"')
-                position += 2
-                continue
-            if escaped == "n":
-                result.append("\n")
-                position += 2
-                continue
-            if escaped == "t":
-                result.append("\t")
-                position += 2
-                continue
-            if escaped == "r":
-                result.append("\r")
-                position += 2
-                continue
-        result.append(character)
-        position += 1
-    return "".join(result)
+    return _ESCAPE_RE.sub(lambda match: _ESCAPES[match.group(1)], raw)

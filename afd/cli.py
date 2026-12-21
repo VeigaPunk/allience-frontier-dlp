@@ -11,7 +11,7 @@ import sys
 import threading
 import traceback
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from . import __version__, formats
 from .config import as_bool, load_config
@@ -29,6 +29,7 @@ from .contracts import (
 )
 from .runner import (
     CODEC_SUFFIXES,
+    UNTAGGED_CODECS,
     CaptureSummary,
     RunOptions,
     choose_output_path,
@@ -120,7 +121,7 @@ class _PostField(NamedTuple):
     """How one `PostOptions` field is spelled on the command line and in the configuration."""
     dest: str       # argparse destination
     key: str        # configuration key
-    kind: str       # negated | flag | number | duration | integer | text | layout
+    kind: str       # negated | flag | number | duration | integer | text | layout | tags
 
 
 # Every PostOptions field has exactly one entry; `_post_options` builds the dataclass from it.
@@ -138,6 +139,7 @@ POST_FIELDS: Dict[str, _PostField] = {
     "fold": _PostField("fold", "AFD_FOLD", "flag"),
     "downmix": _PostField("downmix", "AFD_DOWNMIX", "layout"),
     "manifest": _PostField("manifest", "AFD_NO_MANIFEST", "negated"),
+    "tags": _PostField("tag", "AFD_TAG", "tags"),
 }
 
 
@@ -150,6 +152,18 @@ def _layout(value: Optional[str]) -> Optional[str]:
     return value or None
 
 
+def _tags(values: Sequence[str]) -> Tuple[Tuple[str, str], ...]:
+    """NAME=VALUE items; a name given again replaces the earlier one."""
+    tags: Dict[str, str] = {}
+    for item in values:
+        name, separator, value = item.partition("=")
+        name = name.strip().lower()
+        if not separator or not name or not (name.isascii() and name.isprintable()):
+            raise UsageError("a tag is NAME=VALUE, got %r" % item)
+        tags[name] = value
+    return tuple(tags.items())
+
+
 def _post_value(args: argparse.Namespace, config: Mapping[str, str], field: _PostField, default: Any) -> Any:
     option = "--" + field.dest.replace("_", "-")
     if field.kind == "negated":
@@ -160,6 +174,8 @@ def _post_value(args: argparse.Namespace, config: Mapping[str, str], field: _Pos
         return _float(str(_setting(args, config, field.dest, field.key, default)))
     if field.kind == "duration":
         return _nonnegative(_float(str(_setting(args, config, field.dest, field.key, default))), option)
+    if field.kind == "tags":
+        return _tags(_setting(args, config, field.dest, field.key, default, lambda value: [value]))
     if field.kind == "integer":
         return _setting(args, config, field.dest, field.key, default, _int)
     value = _setting(args, config, field.dest, field.key, default)
@@ -182,6 +198,8 @@ def _post_options(args: argparse.Namespace, config: Mapping[str, str]) -> PostOp
         raise UsageError("--select cannot be combined with --fold or --downmix")
     if options.split and not options.trim:
         raise UsageError("--split needs trimming; do not combine it with --no-trim")
+    if options.tags and options.codec in UNTAGGED_CODECS:
+        raise UsageError("a %s file cannot hold tags; leave out --tag or choose another codec" % options.codec)
     if options.split_gap_s <= 0:
         raise UsageError("--gap must be positive")
     return options
@@ -303,6 +321,7 @@ def _add_post_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--select", metavar="LAYOUT", help="keep only this layout's channels, unmixed")
     parser.add_argument("--fold", action="store_true", default=None, help="drop channels that stayed silent")
     parser.add_argument("--downmix", metavar="LAYOUT", help="mix down to this channel layout")
+    parser.add_argument("--tag", metavar="NAME=VALUE", action="append", help="write this tag (title, artist, ...) into the file; repeatable")
     parser.add_argument("--no-manifest", dest="manifest", action="store_false", default=None, help="do not write the JSON manifest")
     parser.add_argument("--manifest", dest="manifest", action="store_true", default=None, help=argparse.SUPPRESS)
 
@@ -350,6 +369,9 @@ def build_parser() -> argparse.ArgumentParser:
     analyze = plain_command("analyze", "channel distribution, loudness and silence of a file")
     analyze.add_argument("file")
     analyze.add_argument("--threshold", type=float, metavar="DB", help="silence threshold in dBFS")
+
+    verify = plain_command("verify", "check files against the size and checksum in their manifests")
+    verify.add_argument("files", nargs="+", metavar="FILE")
 
     trim = plain_command("trim", "post-process an existing audio file")
     trim.add_argument("file")
@@ -588,6 +610,33 @@ def _analyze(args: argparse.Namespace) -> int:
     return Exit.OK
 
 
+def _verify(args: argparse.Namespace) -> int:
+    from . import post as post_package
+
+    status = Exit.OK
+    report: List[Dict[str, Any]] = []
+    for name in args.files:
+        path = Path(name).expanduser()
+        try:
+            problems = post_package.verify(path)
+        except TargetNotFound as exc:
+            # The other files are still worth checking.
+            problems = [str(exc)]
+            status = Exit.NOT_FOUND
+        if problems and status == Exit.OK:
+            status = Exit.FAILURE
+        report.append({"path": str(path), "ok": not problems, "problems": problems})
+    if args.json:
+        print(json.dumps({"files": report}, sort_keys=True, separators=(",", ":")))
+        return status
+    for entry in report:
+        if entry["problems"]:
+            print("afd: %s: %s" % (entry["path"], "; ".join(entry["problems"])), file=sys.stderr)
+        elif not args.quiet:
+            print("%s: OK" % entry["path"])
+    return status
+
+
 def _shape(channels: Sequence[str], channel_map: Sequence[str]) -> str:
     """Layout name, or the server's own position names when they have no ffmpeg name."""
     return formats.layout_name(channels) if channels else ",".join(channel_map) or "unknown"
@@ -792,6 +841,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         return _devices(args)
     if args.command == "analyze":
         return _analyze(args)
+    if args.command == "verify":
+        return _verify(args)
     if args.command == "trim":
         return _trim(args)
     if args.command == "doctor":

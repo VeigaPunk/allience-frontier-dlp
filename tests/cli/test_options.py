@@ -298,6 +298,7 @@ class PostOptionTests(_CliTestCase):
         "fold": (["--fold"], "on", True),
         "downmix": (["--downmix", "stereo"], "stereo", "stereo"),
         "manifest": (["--no-manifest"], "true", False),
+        "tags": (["--tag", "Title=a=b"], "title=a=b", (("title", "a=b"),)),
     }
 
     def test_every_post_field_is_reachable_from_the_command_line_and_the_configuration(self):
@@ -322,6 +323,13 @@ class PostOptionTests(_CliTestCase):
                 environ[key] = configured
                 self.assertEqual(self.parse("record", environ=environ).run_options.post, only_this)
             self.assertEqual(self.warnings, [])
+
+    def test_tags_are_named_once_and_refused_where_nothing_holds_them(self):
+        tags = self.parse("record", "--tag", "title=a", "--tag", "artist=x", "--tag", "TITLE=b")
+        self.assertEqual(tags.run_options.post.tags, (("title", "b"), ("artist", "x")))
+        for argv in (["--tag", "title"], ["--tag", "=x"], ["--tag", "title=a", "--codec", "ac3"]):
+            with self.subTest(argv=argv), self.assertRaises(UsageError):
+                self.parse("record", *argv)
 
     def test_post_defaults_come_from_the_contract(self):
         self.assertEqual(self.parse("record").run_options.post, PostOptions())

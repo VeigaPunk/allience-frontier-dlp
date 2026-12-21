@@ -85,7 +85,7 @@ class SessionTests(unittest.TestCase):
         if pid is None:
             pid = os.getpid()
         if start is None:
-            start = session._process_start_time(pid) or "0"
+            start = contracts.process_start(pid) or "0"
         if result_path is None:
             result_path = session._result_path(session_id)
         state = {
@@ -268,7 +268,7 @@ class SessionTests(unittest.TestCase):
         self.assertIsNotNone(state)
         self.assertEqual(state["session_id"], session_id)
         self.assertEqual(state["pid"], os.getpid())
-        self.assertEqual(state["start"], session._process_start_time(os.getpid()))
+        self.assertEqual(state["start"], contracts.process_start(os.getpid()))
         self.assertEqual(state["arguments"], arguments)
         self.assertEqual(payload["state"], "active")
         self.assertEqual(payload["pid"], os.getpid())
@@ -282,7 +282,7 @@ class SessionTests(unittest.TestCase):
 
         def spawn(session_id, arguments):
             spawned.append((session_id, list(arguments)))
-            return os.getpid(), session._process_start_time(os.getpid())
+            return os.getpid(), contracts.process_start(os.getpid())
 
         fake = FakeServer("inactive")
         with mock.patch.object(session, "_spawn_worker", side_effect=spawn), self._server_patch(fake):
@@ -311,7 +311,7 @@ class SessionTests(unittest.TestCase):
             return types.SimpleNamespace(returncode=0)
 
         def spawn(session_id, arguments):
-            return os.getpid(), session._process_start_time(os.getpid())
+            return os.getpid(), contracts.process_start(os.getpid())
 
         fake = FakeServer("inactive")
         with mock.patch.object(session, "_spawn_worker", side_effect=spawn), self._server_patch(
@@ -359,7 +359,7 @@ class SessionTests(unittest.TestCase):
 
         def spawn(session_id, arguments):
             spawned.append(session_id)
-            return os.getpid(), session._process_start_time(os.getpid())
+            return os.getpid(), contracts.process_start(os.getpid())
 
         with mock.patch.object(session, "_spawn_worker", side_effect=spawn), self._server_patch(fake):
             code, payload, err = self._run_json(session.start, ["--sink", "fresh"], True)
@@ -382,7 +382,7 @@ class SessionTests(unittest.TestCase):
 
         def spawn(session_id, arguments):
             spawned.append(session_id)
-            return os.getpid(), session._process_start_time(os.getpid())
+            return os.getpid(), contracts.process_start(os.getpid())
 
         fake = FakeServer("inactive")
         with mock.patch.object(session, "_spawn_worker", side_effect=spawn), self._server_patch(fake):
@@ -424,7 +424,7 @@ class SessionTests(unittest.TestCase):
 
         def spawn(session_id, arguments):
             spawned.append(session_id)
-            return os.getpid(), session._process_start_time(os.getpid())
+            return os.getpid(), contracts.process_start(os.getpid())
 
         with mock.patch.object(session, "_spawn_worker", side_effect=spawn), self._server_patch(fake):
             code, payload, err = self._run_json(session.toggle, ["--sink", "fresh"], True)
@@ -444,7 +444,7 @@ class SessionTests(unittest.TestCase):
         def spawn(session_id, arguments):
             if on_spawn is not None:
                 on_spawn(session_id)
-            return os.getpid(), session._process_start_time(os.getpid())
+            return os.getpid(), contracts.process_start(os.getpid())
 
         return mock.patch.object(session, "_spawn_worker", side_effect=spawn)
 
@@ -907,18 +907,18 @@ class SessionTests(unittest.TestCase):
         proc = self.runtime / "proc"
         self._write_stat(proc, 7001, "S", "111", comm="python ) with parens")
 
-        self.assertEqual(session._process_start_time(7001, proc), "111")
+        self.assertEqual(contracts.process_start(7001, proc), "111")
         self.assertTrue(session._identity_alive(7001, "111", proc))
         self.assertFalse(session._identity_alive(7001, "222", proc))
         self.assertFalse(session._identity_alive(7002, "111", proc))
 
         self._write_stat(proc, 7001, "Z", "111")
-        self.assertIsNone(session._process_start_time(7001, proc))
+        self.assertIsNone(contracts.process_start(7001, proc))
         self.assertFalse(session._identity_alive(7001, "111", proc))
 
     def test_process_identity_reads_the_real_current_process(self) -> None:
         pid = os.getpid()
-        start = session._process_start_time(pid)
+        start = contracts.process_start(pid)
         self.assertIsNotNone(start)
         self.assertTrue(session._identity_alive(pid, start))
         self.assertFalse(session._identity_alive(pid, "not-the-start"))

@@ -95,6 +95,7 @@ with pip, for example into a virtual environment (`pip install .`).
 | `afd devices [--json]` | Sinks and playback streams with their channel layouts. |
 | `afd doctor [--json]` | The tools, the usable capture backends, the audio server, and what to install. |
 | `afd analyze FILE [--json]` | Channel distribution, loudness and silence of any audio file. |
+| `afd verify FILE… [--json]` | Check outputs against the size and SHA-256 in their manifests. |
 | `afd trim FILE [-o OUT] [POST OPTIONS]` | Trim, select, fold, mix down or re-encode an existing audio file. |
 
 `TARGET` chooses what is captured:
@@ -251,6 +252,7 @@ The default output is FLAC. Post-processing options, for `record`, `run`, `start
 | `--select LAYOUT` | Keep only this layout's channels, unmixed. They must be channels the recording has. |
 | `--fold` | Leave out the channels that stayed silent. |
 | `--downmix LAYOUT` | Mix down to this layout. The only option that mixes channels. |
+| `--tag NAME=VALUE` | Write a tag, such as `title` or `artist`, into the file; repeatable. Not for AC-3 and E-AC-3, which cannot hold any; WAV and M4A keep only the names they know, and a dropped tag is reported. |
 | `--no-manifest` | Do not write the JSON manifest. |
 
 `--select`, `--fold` and `--downmix` exclude each other.
@@ -308,7 +310,9 @@ The manifest is `<output>.json`; its schema is described in
 - `output` — codec, layout, rate, bit depth, sample count, size and SHA-256 of the file, what
   became of a channel selection, and every conversion that was made.
 
-`afd analyze FILE` prints the same analysis for any file ffmpeg can read.
+`afd analyze FILE` prints the same analysis for any file ffmpeg can read. `afd verify FILE…`
+checks files against the size and SHA-256 in their manifests, for example after copying an
+archive: it exits 1 when a file differs and 6 when a file or its manifest is missing.
 
 ```sh
 afd record --app mpv -o film.flac               # the stream's own layout
@@ -317,6 +321,8 @@ afd run --codec wavpack -o game.wv -- ./game    # 7.1 sink, the channels the gam
 afd record --sink alsa_output.hdmi --duration 60 --codec wav
 afd trim take.caf --select 5.1 -o take.flac     # six channels of a wider recording
 afd analyze take.flac --json
+afd record --app mpv --tag title="Lecture 4" --tag artist="Dr. X" -o lecture.flac
+afd verify ~/Music/*.flac
 ```
 
 ## Hotkey
@@ -383,6 +389,7 @@ environment variable of the same name, the command-line option.
 | `AFD_SELECT` | `--select` | Layout whose channels are kept. |
 | `AFD_FOLD` | `--fold` | `1` = leave out silent channels. |
 | `AFD_DOWNMIX` | `--downmix` | Layout to mix down to. |
+| `AFD_TAG` | `--tag` | One tag to write, as `name=value`. |
 | `AFD_NO_MANIFEST` | `--no-manifest` | `1` = no manifest. |
 | `AFD_OUTPUT` | `-o` | Output file or directory. |
 | `AFD_KEEP_MASTER` | `--keep-master` | `1` = keep the lossless master. |
@@ -529,6 +536,7 @@ tests/run.sh                                 # hermetic suite: no audio server, 
 python3 -m unittest discover -s tests -t .   # the same, without the wrapper
 AFD_LIVE=1 tests/run.sh                      # plus the live tests
 shellcheck install.sh bin/afd integrations/gnome.sh tests/run.sh
+python3 tools/frontier.py --against main     # is this change an improvement? see docs/FRONTIER.md
 ```
 
 The hermetic suite needs `ffmpeg` and no audio server: the server is replaced by mocks, and
@@ -550,7 +558,8 @@ individual packages run on your own server, on null sinks they load themselves.
 | `afd/post/` | Trim, analysis, channel selection, encoding, manifest. |
 | `afd/cli.py`, `afd/runner.py` | Options, summaries, and the one place that runs a capture from tap to file. |
 | `afd/session.py`, `afd/config.py` | Background captures (`start`, `stop`, `toggle`, `status`) and the configuration file. |
-| `docs/` | Contract, architecture, limitations, manifest schema. |
+| `docs/` | Contract, architecture, limitations, manifest schema, the improvement loop. |
+| `tools/frontier.py` | Measures a change against a revision: keep it when an axis improves and none gets worse. |
 | `integrations/` | Hotkey snippets. |
 
 ## Agent skill

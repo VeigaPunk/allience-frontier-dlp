@@ -34,6 +34,7 @@ CONFIG_KEYS = frozenset({
     "AFD_FOLD",
     "AFD_DOWNMIX",
     "AFD_NO_MANIFEST",
+    "AFD_TAG",
     "AFD_OUTPUT",
     "AFD_KEEP_MASTER",
     "AFD_NOTIFY",

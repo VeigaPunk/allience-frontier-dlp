@@ -96,6 +96,7 @@ correlated material as duplicates.
 | `source_samples` | integer | Pre-encode frames in the padded trim range, before any lossy-codec rate conversion. |
 | `source_rate` | integer | Master sample rate in Hz. |
 | `select` | object or `null` | The channel selection that was asked for and what became of it; `null` when `PostOptions.select` was not set. See below. |
+| `tags` | object | The tags that were asked for with `--tag`, by name. |
 | `warnings` | array of strings | Where the file deviates from what was asked for, or signal was lost. Each is also raised as a Python `RuntimeWarning` prefixed with the output path. See below. |
 | `notes` | array of strings | Choices made by default and other facts worth knowing that are neither a deviation nor a loss. Never raised as warnings. See below. |
 
@@ -174,9 +175,10 @@ unknown, so with it a master is taken to have FFmpeg's default layout for its ch
 
 ### Frames and blocks
 
-The master's container decides in what pieces its audio arrives: FFmpeg reads a capture master
-(CAF) in packets of at most 4096 bytes, which is 128 frames of 7.1 float, and a WAV in packets
-of 4096 frames. A sample-accurate cut starts inside a packet, so the first piece after it has
+The source decides in what pieces its audio arrives. FFmpeg demuxes a capture master (CAF) in
+packets of at most 4096 bytes, which is 128 frames of 7.1 float, and a WAV in packets of 4096
+frames; since FFmpeg 5.1 `afd` has a master read as the raw PCM behind its header instead, which
+is several times faster and gives pieces of yet another size. A sample-accurate cut starts inside a packet, so the first piece after it has
 some arbitrary short length, and so has the last. None of that reaches the output: the cut is
 regrouped into frames of 4096 samples before anything else, so the same samples give the same
 file whatever held them, dither included.

@@ -9,20 +9,7 @@ import stat
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from afd.contracts import Busy, runtime_dir
-
-
-def process_start(pid: int) -> Optional[str]:
-    """Linux process start ticks, read without splitting the command name."""
-    try:
-        data = Path("/proc/%d/stat" % pid).read_text(encoding="utf-8")
-    except (FileNotFoundError, PermissionError, ProcessLookupError):
-        return None
-    close = data.rfind(") ")
-    if close < 0:
-        return None
-    fields = data[close + 2 :].split()
-    return fields[19] if len(fields) > 19 else None
+from afd.contracts import Busy, process_start, runtime_dir
 
 
 def process_alive(identity: Any) -> bool:

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 from afd import contracts, formats
-from .encode import default_suffix, encode, ffmpeg_version, file_digest, widen_range
+from .encode import ask_ahead, default_suffix, encode, ffmpeg_version, file_digest, widen_range
 from .scan import Scan, StreamInfo, probe, scan, survey
 
 
@@ -22,6 +22,29 @@ def analyze(path: Path, threshold_db: float = -80.0) -> contracts.Analysis:
     as None. Program activity is evaluated per sample across every channel.
     """
     return scan(Path(path), threshold_db=threshold_db).analysis
+
+
+def verify(path: Path) -> List[str]:
+    """What differs between an output and its manifest; empty when the file is intact.
+
+    `TargetNotFound` when either is missing.
+    """
+    path = Path(path)
+    manifest = Path(str(path) + ".json")
+    for wanted in (path, manifest):
+        if not wanted.is_file():
+            raise contracts.TargetNotFound("no such file: %s" % wanted)
+    try:
+        output = json.loads(manifest.read_text(encoding="utf-8"))["output"]
+        size, digest = int(output["bytes"]), str(output["sha256"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return ["%s is not a manifest afd wrote" % manifest]
+    found = path.stat().st_size
+    if found != size:
+        return ["holds %d bytes, the manifest says %d" % (found, size)]
+    if file_digest(path) != digest:
+        return ["its SHA-256 is not the one in the manifest"]
+    return []
 
 
 def _analysis_json(scan_result: Scan) -> Dict[str, Any]:
@@ -103,6 +126,7 @@ def _manifest(output_path: Path, result: Any, selected: Scan,
             "source_samples": result.source_samples,
             "source_rate": result.source_rate,
             "select": selection,
+            "tags": dict(options.tags),
             "warnings": list(result.warnings),
             "notes": list(result.notes),
         },
@@ -212,11 +236,13 @@ def process(master: Path, out: Path, options: contracts.PostOptions,
     _validate_options(options)
     info = probe(master)
     wanted = _selection(options, info)
-    found = survey(
-        master, threshold_db=options.threshold_db,
-        min_silence_s=options.min_silence_s, split_gap_s=options.split_gap_s,
-        info=info,
-    )
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        ask_ahead(pool)
+        found = survey(
+            master, threshold_db=options.threshold_db,
+            min_silence_s=options.min_silence_s, split_gap_s=options.split_gap_s,
+            info=info,
+        )
     if not found.sections:
         raise contracts.TargetNotFound(
             "no program found: every sample in %s is below %.6g dBFS"
@@ -262,7 +288,7 @@ def process(master: Path, out: Path, options: contracts.PostOptions,
             for output_path, cut_start, cut_end, over_full_scale, plan, noted in plans:
                 target_channels, positions, reported, _ = plan
                 results.append(encode(
-                    master, output_path, info, cut_start, cut_end,
+                    output_path, info, cut_start, cut_end,
                     target_channels, options, positions, bool(options.downmix),
                     over_full_scale, reported, noted,
                 ))

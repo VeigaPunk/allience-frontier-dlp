@@ -8,15 +8,18 @@ from __future__ import annotations
 import array
 import functools
 import hashlib
+import json
 import math
 from pathlib import Path
 import subprocess
 import sys
 import warnings
+from concurrent.futures import Executor
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from afd import contracts, formats
+from .pcm import has_layout_api
 from .scan import StreamInfo, probe
 
 
@@ -30,6 +33,7 @@ class CodecSpec:
     max_channels: int
     layouts: Optional[Tuple[str, ...]] = None
     rates: Tuple[int, ...] = ()
+    tags: bool = True
 
 
 CODECS: Dict[str, CodecSpec] = {
@@ -55,12 +59,14 @@ CODECS: Dict[str, CodecSpec] = {
         ("mono", "stereo", "3.0", "quad(side)", "quad", "4.0", "5.0(side)",
          "5.0", "2.1", "3.1", "4.1", "5.1(side)", "5.1"),
         (48000, 44100, 32000),
+        tags=False,
     ),
     "ac3": CodecSpec(
         "ac3", "ac3", ".ac3", False, (), 6,
         ("mono", "stereo", "3.0", "quad(side)", "quad", "4.0", "5.0(side)",
          "5.0", "2.1", "3.1", "4.1", "5.1(side)", "5.1"),
         (48000, 44100, 32000),
+        tags=False,
     ),
 }
 
@@ -173,38 +179,24 @@ def _tail(data: bytes, limit: int = 32768) -> str:
     return data[-limit:].decode("utf-8", "replace").strip()
 
 
-@functools.lru_cache(maxsize=8)
-def _ffmpeg_help(ffmpeg: str) -> str:
-    result = _run((ffmpeg, "-hide_banner", "-h", "full"))
+def _listed(ffmpeg: str, what: str, flag: str) -> FrozenSet[str]:
+    """Names in `ffmpeg -<what>` whose flags column starts with `flag`."""
+    result = _run((ffmpeg, "-hide_banner", "-" + what))
     if result.returncode:
-        raise contracts.MissingDependency("cannot query ffmpeg: %s" % _tail(result.stderr))
-    return result.stdout.decode("utf-8", "replace")
-
-
-@functools.lru_cache(maxsize=8)
-def _encoders(ffmpeg: str) -> Tuple[str, ...]:
-    result = _run((ffmpeg, "-hide_banner", "-encoders"))
-    if result.returncode:
-        raise contracts.MissingDependency("cannot query ffmpeg encoders: %s" % _tail(result.stderr))
-    found = []
-    for line in result.stdout.decode("utf-8", "replace").splitlines():
-        fields = line.split()
-        if len(fields) >= 2 and fields[0].startswith("A"):
-            found.append(fields[1])
-    return tuple(found)
+        raise contracts.MissingDependency(
+            "cannot query ffmpeg %s: %s" % (what, _tail(result.stderr)))
+    rows = (line.split() for line in result.stdout.decode("utf-8", "replace").splitlines())
+    return frozenset(row[1] for row in rows if len(row) >= 2 and row[0].startswith(flag))
 
 
 @functools.lru_cache(maxsize=8)
-def _muxers(ffmpeg: str) -> Tuple[str, ...]:
-    result = _run((ffmpeg, "-hide_banner", "-muxers"))
-    if result.returncode:
-        raise contracts.MissingDependency("cannot query ffmpeg muxers: %s" % _tail(result.stderr))
-    found = []
-    for line in result.stdout.decode("utf-8", "replace").splitlines():
-        fields = line.split()
-        if len(fields) >= 2 and fields[0].startswith("E"):
-            found.append(fields[1])
-    return tuple(found)
+def _encoders(ffmpeg: str) -> FrozenSet[str]:
+    return _listed(ffmpeg, "encoders", "A")
+
+
+@functools.lru_cache(maxsize=8)
+def _muxers(ffmpeg: str) -> FrozenSet[str]:
+    return _listed(ffmpeg, "muxers", "E")
 
 
 @functools.lru_cache(maxsize=8)
@@ -216,9 +208,15 @@ def ffmpeg_version(ffmpeg: str) -> str:
     return line[0] if line else "unknown"
 
 
-def _has_layout_api(ffmpeg: str) -> bool:
-    """Whether this ffmpeg has the channel-layout API of 5.1 (`-ch_layout`, `ochl`)."""
-    return "-ch_layout" in _ffmpeg_help(ffmpeg)
+def ask_ahead(pool: Executor) -> None:
+    """Have ffmpeg asked now, on `pool`, what `encode` and the manifest need to know later.
+
+    The answers are cached. A query that fails here fails again, and is reported, where its
+    answer is used.
+    """
+    ffmpeg = contracts.tool("ffmpeg")
+    for query in (_encoders, _muxers, ffmpeg_version):
+        pool.submit(query, ffmpeg)
 
 
 def _encoder_for(ffmpeg: str, codec: str) -> str:
@@ -237,13 +235,22 @@ def _encoder_for(ffmpeg: str, codec: str) -> str:
     return spec.encoder
 
 
-def default_suffix(codec: str) -> str:
+def _codec_spec(codec: str) -> CodecSpec:
     try:
-        return CODECS[codec].suffix
+        return CODECS[codec]
     except KeyError as exc:
         raise contracts.UsageError(
             "unknown codec %r; choose %s" % (codec, ", ".join(sorted(CODECS)))
         ) from exc
+
+
+def default_suffix(codec: str) -> str:
+    return _codec_spec(codec).suffix
+
+
+# Opus mapping family 1 defines exactly one surround layout per channel count;
+# any other one would silently be given that map.
+_OPUS_SURROUND = ("3.0", "quad", "5.0", "5.1", "6.1", "7.1")
 
 
 def _layout_supported(codec: str, encoder: str, layout: str, channels: int) -> bool:
@@ -253,36 +260,18 @@ def _layout_supported(codec: str, encoder: str, layout: str, channels: int) -> b
     if encoder == "opus" and channels > 2:
         return False
     if codec == "opus" and channels > 2:
-        # Opus mapping family 1 has exactly one defined position order for
-        # each count. Let libopus validate uncommon aliases rather than
-        # silently assigning a different surround map.
-        expected = formats.FFMPEG_DEFAULT_LAYOUT.get(channels)
-        if channels == 3:
-            expected = "3.0"
-        elif channels == 4:
-            expected = "quad"
-        elif channels == 5:
-            expected = "5.0"
-        elif channels == 7:
-            expected = "6.1"
-        if layout != expected:
-            return False
-    if spec.layouts is not None and layout not in spec.layouts:
-        return False
-    return True
+        return layout in _OPUS_SURROUND
+    return spec.layouts is None or layout in spec.layouts
 
 
 def _alternatives(ffmpeg: str, layout: str, channels: int, excluded: str) -> List[str]:
     result = []
-    available = _encoders(ffmpeg)
     for name, spec in CODECS.items():
         if name == excluded or not spec.lossless:
             continue
         try:
             encoder = _encoder_for(ffmpeg, name)
         except contracts.MissingDependency:
-            continue
-        if encoder not in available:
             continue
         if _layout_supported(name, encoder, layout, channels):
             result.append(name)
@@ -305,10 +294,7 @@ def _target_rate(codec: str, source_rate: int) -> int:
     rates = CODECS[codec].rates
     if not rates or source_rate in rates:
         return source_rate
-    # Opus is always decoded at 48 kHz. For AAC/AC-3 pick the nearest
-    # supported rate, preferring the higher rate on a tie.
-    if codec == "opus":
-        return 48_000
+    # The nearest supported rate, preferring the higher one on a tie.
     return min(rates, key=lambda rate: (abs(rate - source_rate), -rate))
 
 
@@ -388,29 +374,24 @@ def _filters(start: int, end: int, source: StreamInfo, target_layout: str,
     return ",".join(chain)
 
 
-def _base_command(ffmpeg: str, path: Path, demuxer: Optional[str] = None) -> List[str]:
-    command = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
-    if demuxer is not None:
-        command += ["-f", demuxer]
-    return command + ["-i", str(path), "-map", "0:a:0", "-vn", "-sn", "-dn",
-                      "-map_metadata", "-1"]
+def _base_command(ffmpeg: str, source: Sequence[str]) -> List[str]:
+    """`source` is the input: its path behind `-i` and any options for reading it."""
+    return [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", *source,
+            "-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1"]
 
 
 def _decode_command(ffmpeg: str, path: Path, raw_format: str,
                     demuxer: Optional[str] = None) -> List[str]:
-    codec = {"s16le": "pcm_s16le", "s24le": "pcm_s24le",
-             "s32le": "pcm_s32le", "f32le": "pcm_f32le"}[raw_format]
-    return _base_command(ffmpeg, path, demuxer) + [
-        "-acodec", codec, "-f", raw_format, "pipe:1",
+    named = ("-f", demuxer) if demuxer is not None else ()
+    return _base_command(ffmpeg, (*named, "-i", str(path))) + [
+        "-acodec", "pcm_" + raw_format, "-f", raw_format, "pipe:1",
     ]
 
 
-def _reference_command(ffmpeg: str, path: Path, filter_chain: str,
+def _reference_command(ffmpeg: str, source: StreamInfo, filter_chain: str,
                        raw_format: str) -> List[str]:
-    codec = {"s16le": "pcm_s16le", "s24le": "pcm_s24le",
-             "s32le": "pcm_s32le", "f32le": "pcm_f32le"}[raw_format]
-    return _base_command(ffmpeg, path) + [
-        "-af", filter_chain, "-acodec", codec, "-flags:a", "+bitexact",
+    return _base_command(ffmpeg, source.input) + [
+        "-af", filter_chain, "-acodec", "pcm_" + raw_format, "-flags:a", "+bitexact",
         "-f", raw_format, "pipe:1",
     ]
 
@@ -434,7 +415,7 @@ def _finish_process(process: subprocess.Popen, purpose: str) -> None:
         raise contracts.CaptureFailed("%s: %s" % (purpose, _tail(stderr)))
 
 
-def _verify_lossless(ffmpeg: str, master: Path, output: Path, filter_chain: str,
+def _verify_lossless(ffmpeg: str, master: StreamInfo, output: Path, filter_chain: str,
                      raw_format: str, channels: int) -> int:
     expected = _popen(_reference_command(ffmpeg, master, filter_chain, raw_format))
     actual = _popen(_decode_command(ffmpeg, output, raw_format))
@@ -495,10 +476,10 @@ def _count_decoded(ffmpeg: str, output: Path, channels: int,
     return frames
 
 
-def _measure_over_scale(ffmpeg: str, master: Path, filter_chain: str,
+def _measure_over_scale(ffmpeg: str, master: StreamInfo, filter_chain: str,
                         channels: int) -> int:
     """Count overs after fold/downmix but before integer quantization."""
-    command = _base_command(ffmpeg, master) + [
+    command = _base_command(ffmpeg, master.input) + [
         "-af", filter_chain, "-acodec", "pcm_f64le", "-f", "f64le", "pipe:1",
     ]
     process = _popen(command)
@@ -529,7 +510,7 @@ def _measure_over_scale(ffmpeg: str, master: Path, filter_chain: str,
     return count
 
 
-def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
+def encode(output: Path, info: StreamInfo, start: int, end: int,
            target_channels: Tuple[str, ...], options: contracts.PostOptions,
            fold_indices: Optional[Tuple[int, ...]], downmix: bool,
            source_over_scale: int, reported: Sequence[str] = (),
@@ -545,11 +526,7 @@ def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
     made by default and stays in the result.
     """
     codec = options.codec.lower()
-    spec = CODECS.get(codec)
-    if spec is None:
-        raise contracts.UsageError(
-            "unknown codec %r; choose %s" % (codec, ", ".join(sorted(CODECS)))
-        )
+    spec = _codec_spec(codec)
     ffmpeg = contracts.tool("ffmpeg")
     encoder = CODECS[codec].encoder if codec == "wav" else _encoder_for(ffmpeg, codec)
     target_layout = formats.layout_name(target_channels)
@@ -558,6 +535,8 @@ def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
         raise contracts.MissingDependency(
             "ffmpeg muxer %r needed for %s is not installed" % (spec.muxer, codec)
         )
+    if options.tags and not spec.tags:
+        raise contracts.UsageError("a %s file cannot hold tags" % codec)
     bits = _depth(codec, info, options.bits)
     sample_format = _sample_format(codec, info, bits)
     rate = _target_rate(codec, info.rate)
@@ -568,7 +547,7 @@ def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
                 "ffmpeg encoder %r needed for %d-bit WAV is not installed" % (encoder, bits or 16)
             )
     dither = bool(spec.lossless and bits is not None and bits < info.bits and sample_format != "flt")
-    layout_api = _has_layout_api(ffmpeg)
+    layout_api = has_layout_api(ffmpeg)
     filter_chain = _filters(
         start, end, info, target_layout, fold_indices, downmix, rate,
         sample_format, bits, dither, layout_api,
@@ -599,12 +578,12 @@ def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
         # longer reveal that clipping happened during the downmix itself.
         prequant = _filters(start, end, info, target_layout, fold_indices, True,
                             info.rate, "dblp", None, False, layout_api)
-        overs = _measure_over_scale(ffmpeg, master, prequant, len(target_channels))
+        overs = _measure_over_scale(ffmpeg, info, prequant, len(target_channels))
         if overs:
             messages.append("downmix exceeds full scale at %d samples; clipping may occur" % overs)
 
     output.parent.mkdir(parents=True, exist_ok=True)
-    command = _base_command(ffmpeg, master) + ["-af", filter_chain, "-c:a", encoder]
+    command = _base_command(ffmpeg, info.input) + ["-af", filter_chain, "-c:a", encoder]
     block = _block_samples(codec, rate, len(target_channels))
     if block is not None:
         command += ["-frame_size", str(block)]
@@ -641,6 +620,8 @@ def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
         command += ["-bits_per_raw_sample", str(bits)]
     if codec == "wav":
         command += ["-rf64", "auto"]
+    for name, value in options.tags:
+        command += ["-metadata", "%s=%s" % (name, value)]
     # Bit-exact mode fixes swresample's dither seed, so the independent decode
     # reference can require byte equality instead of hiding dither behind a
     # tolerance. It does not disable dither or change the sample rate.
@@ -659,9 +640,13 @@ def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
 
     try:
         actual, samples = _verify(
-            ffmpeg, master, output, spec, codec, encoder, info, start, end,
+            ffmpeg, output, spec, codec, encoder, info, start, end,
             target_channels, rate, bits, sample_format, filter_chain, messages,
         )
+        lost = _lost_tags(output, options.tags)
+        if lost:
+            messages.append("a %s file does not hold the tag%s %s" % (
+                output.suffix, "" if len(lost) == 1 else "s", ", ".join(lost)))
     except BaseException:
         # A file that failed its check must not be mistaken for a capture.
         _discard(output)
@@ -675,6 +660,21 @@ def encode(master: Path, output: Path, info: StreamInfo, start: int, end: int,
     )
 
 
+def _lost_tags(path: Path, tags: Sequence[Tuple[str, str]]) -> List[str]:
+    """Names of the tags the container did not keep: some hold only a fixed set."""
+    if not tags:
+        return []
+    result = _run((contracts.tool("ffprobe"), "-v", "error", "-show_entries",
+                   "format_tags:stream_tags", "-of", "json", "-i", str(path)))
+    if result.returncode:
+        raise contracts.CaptureFailed("cannot read back the tags of %s: %s" % (path, _tail(result.stderr)))
+    document = json.loads(result.stdout.decode("utf-8", "replace"))
+    stored = {}  # type: Dict[str, str]
+    for part in [document.get("format", {})] + document.get("streams", []):
+        stored.update((name.lower(), value) for name, value in part.get("tags", {}).items())
+    return [name for name, value in tags if stored.get(name) != value]
+
+
 def _discard(path: Path) -> None:
     try:
         path.unlink()
@@ -682,7 +682,7 @@ def _discard(path: Path) -> None:
         pass
 
 
-def _verify(ffmpeg: str, master: Path, output: Path, spec: CodecSpec, codec: str,
+def _verify(ffmpeg: str, output: Path, spec: CodecSpec, codec: str,
             encoder: str, info: StreamInfo, start: int, end: int,
             target_channels: Tuple[str, ...], rate: int, bits: Optional[int],
             sample_format: Optional[str], filter_chain: str,
@@ -739,7 +739,7 @@ def _verify(ffmpeg: str, master: Path, output: Path, spec: CodecSpec, codec: str
     if spec.lossless:
         raw_format = ("f32le" if sample_format == "flt" else
                       {16: "s16le", 24: "s24le", 32: "s32le"}[bits or 32])
-        samples = _verify_lossless(ffmpeg, master, output, filter_chain, raw_format,
+        samples = _verify_lossless(ffmpeg, info, output, filter_chain, raw_format,
                                    len(target_channels))
         expected = end - start
         if rate != info.rate:

@@ -213,8 +213,16 @@ class TeardownTests(RecordCase):
         self.tools.assert_dead("ffmpeg")
 
     def test_an_exception_in_the_progress_callback_still_reaps_the_children(self):
-        def explode(_progress):
-            raise RuntimeError("progress consumer exploded")
+        def explode(progress):
+            # The first report can come while the recorder is still writing its frames and
+            # the producer is still starting.
+            if progress.elapsed_s >= 1.0:
+                deadline = time.monotonic() + 5.0
+                while backend == "parec" and time.monotonic() < deadline:
+                    if (self.tools.state_dir / "parec.state.json").exists():
+                        break
+                    time.sleep(0.01)
+                raise RuntimeError("progress consumer exploded")
 
         for backend in ("ffmpeg-pulse", "parec"):
             with self.subTest(backend=backend):

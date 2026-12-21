@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import shlex
 import shutil
+import subprocess
 
 from .support import (FFMPEG, RATE, LiveCase, capture_args, live_only, player_command,
                       program_source)
@@ -53,6 +54,9 @@ class StereoProgramTests(LiveCase):
     def test_run_captures_a_program_that_talks_to_pipewire_directly(self) -> None:
         if shutil.which("pw-cat") is None:
             self.skipTest("needs pw-cat, a player that does not use the PulseAudio protocol")
+        usage = subprocess.run(["pw-cat", "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if b"--raw" not in usage.stdout:
+            self.skipTest("this pw-cat cannot play raw samples from a pipe")
         self.load_speakers("stereo")
         before = self.server_state()
         output = self.artifacts / "native.flac"

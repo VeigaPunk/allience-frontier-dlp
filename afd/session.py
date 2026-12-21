@@ -46,7 +46,6 @@ _START_GRACE_S = 2.0
 _WORKER_START_TIMEOUT_S = 5.0
 _POLL_INTERVAL_S = 0.05
 _SERVER_STATES = frozenset({"active", "inactive", "stale"})
-_DEAD_PROCESS_STATES = frozenset({"Z", "X", "x"})
 _NOTIFY_OFF = frozenset({"", "0", "false", "no", "off"})
 
 
@@ -148,27 +147,11 @@ def _remove(path: Path) -> None:
 
 # --- worker identity ------------------------------------------------------------------------
 
-def _process_start_time(pid: int, proc_root: Optional[Path] = None) -> Optional[str]:
-    """Linux /proc start time of `pid`, or None when the process is gone or a zombie."""
-    root = Path("/proc") if proc_root is None else Path(proc_root)
-    try:
-        data = (root / str(int(pid)) / "stat").read_text(encoding="utf-8")
-    except (OSError, ValueError):
-        return None
-    close = data.rfind(") ")
-    if close < 0:
-        return None
-    fields = data[close + 2 :].split()
-    if len(fields) < 20 or fields[0] in _DEAD_PROCESS_STATES:
-        return None
-    return fields[19] or None
-
-
-def _identity_alive(pid: int, start: str, proc_root: Optional[Path] = None) -> bool:
+def _identity_alive(pid: int, start: str, proc_root: Path = Path("/proc")) -> bool:
     """True only for the exact process that recorded this pid and start time."""
     if pid <= 0 or not start or start in ("0", "None"):
         return False
-    return _process_start_time(pid, proc_root) == start
+    return contracts.process_start(pid, proc_root) == start
 
 
 def _state_identity(state: Mapping[str, Any]) -> Tuple[int, str]:
@@ -340,7 +323,7 @@ def _spawn_worker(session_id: str, arguments: Sequence[str]) -> Tuple[int, Optio
     except OSError:
         pass
     pid = int(child.pid)
-    started = _process_start_time(pid)
+    started = contracts.process_start(pid)
     if started is None:
         try:
             os.kill(pid, signal.SIGTERM)
