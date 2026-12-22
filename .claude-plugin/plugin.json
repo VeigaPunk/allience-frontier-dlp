@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "allience-frontier-dlp",
+  "displayName": "Allience Frontier DLP",
+  "version": "0.1.0",
+  "description": "Record what any Linux application plays on PipeWire or PulseAudio, losslessly and with its real channel layout. Includes the afd command and a skill that teaches Claude to use it.",
+  "author": {
+    "name": "VeigaPunk",
+    "url": "https://github.com/VeigaPunk"
+  },
+  "homepage": "https://github.com/VeigaPunk/allience-frontier-dlp",
+  "repository": "https://github.com/VeigaPunk/allience-frontier-dlp",
+  "license": "MIT",
+  "keywords": [
+    "audio",
+    "recording",
+    "pipewire",
+    "pulseaudio",
+    "surround",
+    "linux"
+  ],
+  "documentationUrl": "https://github.com/VeigaPunk/allience-frontier-dlp#readme",
+  "supportUrl": "https://github.com/VeigaPunk/allience-frontier-dlp/issues",
+  "skills": "./skill/"
+}

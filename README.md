@@ -575,6 +575,18 @@ See [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Agent skill
 
+In Claude Code on Linux, install `afd` as a plugin. It puts the `afd` command on Claude's path and
+adds a skill that teaches Claude to use it:
+
+```
+/plugin marketplace add VeigaPunk/ds4cc-marketplace
+/plugin install allience-frontier-dlp@ds4cc
+```
+
+`ffmpeg`, `ffprobe`, `pactl` and Python 3.9+ must be installed. The plugin has no hooks or servers,
+sends nothing over the network, and writes recordings only where you ask. For `afd` in your own
+shell or on a hotkey, use `./install.sh` as well.
+
 The OMP/Agent Skills package for `afd` lives in [`skill/afd/SKILL.md`](skill/afd/SKILL.md).
 Validate it from the checkout with `omp skill publish ./skill/afd --dry-run`.
 
