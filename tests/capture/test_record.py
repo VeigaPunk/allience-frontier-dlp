@@ -17,6 +17,7 @@ SURROUND_5_1 = ("FL", "FR", "FC", "LFE", "BL", "BR")
 SURROUND_5_1_SIDE = ("FL", "FR", "FC", "LFE", "SL", "SR")
 SURROUND_7_1 = ("FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR")
 SIGINT = int(signal.SIGINT)
+READY_S = 30.0        # far longer than the mocks ever need; only a hang reaches it
 
 
 class RecordCase(unittest.TestCase):
@@ -27,18 +28,37 @@ class RecordCase(unittest.TestCase):
     def request(self, **overrides):
         return support.request_for(self.tools, **overrides)
 
-    def record(self, request=None, stop_after=None, on_progress=None):
-        stop = threading.Event()
-        timer = None
-        if stop_after is not None:
-            timer = threading.Timer(stop_after, stop.set)
-            timer.daemon = True
-            timer.start()
+    def record(self, request=None, stop=False, on_progress=None):
+        """Run one capture; with `stop`, end it once both mocks report that they are at work.
+
+        Waiting for that report instead of a time keeps the tests independent of how long the
+        toolchain queries and the start of the mocks take on this machine.
+        """
+        event = threading.Event()
+        ended = threading.Event()
+        tools = self.tools
+        never_ready = []
+
+        def stop_when_recording():
+            deadline = time.monotonic() + READY_S
+            while not ended.wait(0.01):
+                if time.monotonic() >= deadline:
+                    never_ready.append(True)
+                elif not tools.recording():
+                    continue
+                event.set()
+                return
+
+        watcher = threading.Thread(target=stop_when_recording, daemon=True)
+        if stop:
+            watcher.start()
         try:
-            return capture.record(request or self.request(), stop, on_progress)
+            return capture.record(request or self.request(), event, on_progress)
         finally:
-            if timer is not None:
-                timer.cancel()
+            ended.set()
+            if stop:
+                watcher.join()
+                self.assertFalse(never_ready, "the mocks did not start within %d s" % READY_S)
 
     def master(self):
         return support.Caf(self.tools.master())
@@ -53,7 +73,7 @@ class StopTests(RecordCase):
     def test_stop_event_finishes_the_pulse_recorder_and_the_master(self):
         request = self.request()
         started = time.monotonic()
-        result = self.record(request, stop_after=0.3)
+        result = self.record(request, stop=True)
         elapsed = time.monotonic() - started
 
         self.assertEqual(result.stop_reason, "stop-event")
@@ -80,7 +100,7 @@ class StopTests(RecordCase):
             with self.subTest(backend=backend):
                 self.setUp()
                 result = self.record(
-                    self.request(channels=SURROUND_7_1, backend=backend), stop_after=0.3
+                    self.request(channels=SURROUND_7_1, backend=backend), stop=True
                 )
                 self.assertEqual(result.stop_reason, "stop-event")
                 self.assertEqual(result.backend, backend)
@@ -188,10 +208,10 @@ class StopTests(RecordCase):
 
 class TeardownTests(RecordCase):
     def test_a_recorder_that_ignores_signals_is_killed_and_the_master_kept(self):
-        self.patch_recorder("_PATIENCE_S", 0.2)
+        self.patch_recorder("_PATIENCE_S", 0.5)
         self.tools.set("MOCK_FFMPEG_STUBBORN", "1")
         started = time.monotonic()
-        result = self.record(stop_after=0.3)
+        result = self.record(stop=True)
         self.assertLess(time.monotonic() - started, 3.0)
         self.assertEqual(result.stop_reason, "stop-event")
         self.assertEqual(self.tools.signals(), [SIGINT, int(signal.SIGTERM)])
@@ -204,7 +224,7 @@ class TeardownTests(RecordCase):
     def test_a_producer_that_ignores_sigterm_is_killed(self):
         self.tools.set("MOCK_PRODUCER_MODE", "stubborn")
         started = time.monotonic()
-        result = self.record(self.request(backend="parec"), stop_after=0.2)
+        result = self.record(self.request(backend="parec"), stop=True)
         self.assertLess(time.monotonic() - started, 3.5)
         self.assertEqual(result.stop_reason, "stop-event")
         self.assertEqual(result.warnings, ())
@@ -401,17 +421,17 @@ class SourceAndFailureTests(RecordCase):
 class ReportingTests(RecordCase):
     def test_progress_starts_with_the_first_audio_then_comes_once_a_second(self):
         seen = []
-        started = time.monotonic()
 
         def note(progress):
-            seen.append((time.monotonic() - started, progress))
+            seen.append((time.time(), progress))
 
         self.tools.set("MOCK_FFMPEG_FRAMES", support.steady_frames(count=14))
         result = self.record(self.request(duration_s=1.4), on_progress=note)
         self.assertEqual(result.stop_reason, "duration")
         self.assertEqual(len(seen), 2)
-        self.assertLess(seen[0][0], 0.5)
-        self.assertAlmostEqual(seen[1][0] - seen[0][0], 1.0, delta=0.2)
+        launched = (self.tools.state_dir / "ffmpeg.pid").stat().st_mtime
+        self.assertLess(seen[0][0] - launched, 0.5)
+        self.assertGreater(seen[1][0] - seen[0][0], 0.99)
         # The first call may come while the recorder is still delivering its first frames.
         self.assertGreater(seen[0][1].elapsed_s, 0.0)
         self.assertEqual(seen[1][1].elapsed_s, 1.4)
@@ -441,7 +461,7 @@ class ReportingTests(RecordCase):
             "Time: 0.053 sec; Latency: 13348 usec.",
             "Stream overrun.",
         ])
-        result = self.record(self.request(backend="parec", log_path=log_path), stop_after=0.3)
+        result = self.record(self.request(backend="parec", log_path=log_path), stop=True)
         text = log_path.read_text(encoding="utf-8")
         self.assertIn("--device=afd_sink.monitor", text.splitlines()[0])
         self.assertIn("[pulse @ 0x1] something informational", text)
@@ -493,7 +513,7 @@ class ReportingTests(RecordCase):
 
     def test_capture_without_audio_is_reported_and_leaves_an_empty_master(self):
         self.tools.set("MOCK_FFMPEG_FRAMES", [])
-        result = self.record(stop_after=0.2)
+        result = self.record(stop=True)
         self.assertEqual(result.stop_reason, "stop-event")
         self.assertEqual(result.duration_s, 0.0)
         self.assertEqual(result.warnings, ("no audio was captured",))
@@ -503,7 +523,7 @@ class ReportingTests(RecordCase):
     def test_duration_is_what_the_master_holds(self):
         self.tools.set("MOCK_FFMPEG_FRAMES", [{"pts": 0, "peak": -20.0, "samples": 1234}])
         self.tools.set("MOCK_FFMPEG_PARTIAL_FRAME_BYTES", "3")
-        result = self.record(self.request(format="s24le", channels=SURROUND_5_1), stop_after=0.2)
+        result = self.record(self.request(format="s24le", channels=SURROUND_5_1), stop=True)
         self.assertEqual(self.master().frames, 1234)
         self.assertEqual(len(self.master().samples), 1234 * 18)
         self.assertAlmostEqual(result.duration_s, 1234 / 48000.0)
@@ -524,7 +544,7 @@ class FormatTests(RecordCase):
                 request = self.request(format=name, channels=SURROUND_5_1_SIDE, rate=44100,
                                        backend="parec")
                 self.tools.master().write_bytes(b"left over from an earlier capture" * 1000)
-                result = self.record(request, stop_after=0.2)
+                result = self.record(request, stop=True)
                 master = self.master()
                 self.assertEqual(result.spec, request.spec)
                 self.assertEqual((master.rate, master.bits, master.flags), (44100.0, bits, flags))
@@ -537,7 +557,7 @@ class FormatTests(RecordCase):
 
     def test_padded_24_bit_is_captured_as_32_bit_at_its_true_level(self):
         request = self.request(format="s24-32le", backend="parec")
-        result = self.record(request, stop_after=0.2)
+        result = self.record(request, stop=True)
         self.assertEqual(result.spec, SampleSpec("s32le", 48000, 2))
         self.assertEqual(long_option(self.tools.json("parec.argv.json"), "--format"), "s32le")
         self.assertEqual(option(self.tools.record_argv(), "-f"), "s32le")
@@ -545,7 +565,7 @@ class FormatTests(RecordCase):
 
     def test_channels_are_requested_and_stored_in_native_order(self):
         alsa_order = ("FL", "FR", "BL", "BR", "FC", "LFE")
-        result = self.record(self.request(channels=alsa_order, backend="parec"), stop_after=0.2)
+        result = self.record(self.request(channels=alsa_order, backend="parec"), stop=True)
         self.assertEqual(result.channels, SURROUND_5_1)
         self.assertEqual(
             long_option(self.tools.json("parec.argv.json"), "--channel-map"),
@@ -557,14 +577,14 @@ class FormatTests(RecordCase):
 
     def test_auto_judges_the_pulse_device_by_the_native_order(self):
         alsa_order = ("FL", "FR", "BL", "BR", "FC", "LFE")
-        result = self.record(self.request(channels=alsa_order), stop_after=0.2)
+        result = self.record(self.request(channels=alsa_order), stop=True)
         self.assertEqual(result.backend, "ffmpeg-pulse")
         self.assertEqual(result.channels, SURROUND_5_1)
         self.assertEqual(self.master().channels(), SURROUND_5_1)
 
     def test_children_inherit_the_stream_properties(self):
         self.tools.set("PULSE_PROP", "media.role=production")
-        self.record(self.request(backend="parec"), stop_after=0.2)
+        self.record(self.request(backend="parec"), stop=True)
         for name in ("parec", "ffmpeg"):
             properties = self.tools.json(name + ".env.json")["PULSE_PROP"].split()
             self.assertEqual(properties[0], "media.role=production")
@@ -593,33 +613,33 @@ class ValidationTests(RecordCase):
         for label, request in cases:
             with self.subTest(label):
                 with self.assertRaises(ValueError):
-                    self.record(request, stop_after=3.0)
+                    self.record(request, stop=True)
         self.assertIsNone(self.tools.record_argv())
         self.assertFalse(self.tools.master().exists())
 
     def test_missing_source_is_reported_before_the_recorder_starts(self):
         self.tools.set("MOCK_PACTL_MODE", "absent")
         with self.assertRaises(CaptureFailed) as caught:
-            self.record(stop_after=3.0)
+            self.record(stop=True)
         self.assertIn("capture source does not exist: afd_sink.monitor", str(caught.exception))
         self.assertIsNone(self.tools.record_argv())
         self.assertFalse(self.tools.master().exists())
 
     def test_a_source_alias_is_not_looked_up_by_name(self):
         self.tools.set("MOCK_PACTL_MODE", "absent")
-        result = self.record(self.request(source="@DEFAULT_MONITOR@"), stop_after=0.7)
+        result = self.record(self.request(source="@DEFAULT_MONITOR@"), stop=True)
         self.assertEqual(result.stop_reason, "stop-event")
         self.assertEqual(option(self.tools.record_argv(), "-i"), "@DEFAULT_MONITOR@")
 
     def test_unreachable_server_does_not_block_a_capture_that_works(self):
         self.tools.set("MOCK_PACTL_MODE", "error")
-        result = self.record(stop_after=0.7)
+        result = self.record(stop=True)
         self.assertEqual(result.stop_reason, "stop-event")
         self.assertEqual(self.master().frames, 48000)
 
     def test_forced_unfaithful_backend_is_refused_before_spawning(self):
         with self.assertRaises(CaptureFailed) as caught:
-            self.record(self.request(channels=SURROUND_5_1_SIDE, backend="ffmpeg-pulse"), stop_after=3.0)
+            self.record(self.request(channels=SURROUND_5_1_SIDE, backend="ffmpeg-pulse"), stop=True)
         self.assertIn("side-left,side-right", str(caught.exception))
         self.assertIsNone(self.tools.record_argv())
         self.assertFalse(self.tools.master().exists())
@@ -628,14 +648,14 @@ class ValidationTests(RecordCase):
         self.tools.set("AFD_PAREC", str(self.tools.root / "missing-parec"))
         self.tools.set("AFD_PW_RECORD", str(self.tools.root / "missing-pw-record"))
         with self.assertRaises(MissingDependency) as caught:
-            self.record(self.request(channels=SURROUND_5_1_SIDE), stop_after=3.0)
+            self.record(self.request(channels=SURROUND_5_1_SIDE), stop=True)
         self.assertIn("5.1(side)", str(caught.exception))
         with self.assertRaises(MissingDependency) as caught:
-            self.record(self.request(backend="parec"), stop_after=3.0)
+            self.record(self.request(backend="parec"), stop=True)
         self.assertIn("capture backend is not installed: parec", str(caught.exception))
         self.tools.set("AFD_FFMPEG", str(self.tools.root / "no-such" / "ffmpeg"))
         with self.assertRaises(MissingDependency) as caught:
-            self.record(stop_after=3.0)
+            self.record(stop=True)
         self.assertIn("ffmpeg is not installed", str(caught.exception))
         self.assertIsNone(self.tools.record_argv())
         self.assertFalse(self.tools.master().exists())

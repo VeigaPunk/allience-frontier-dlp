@@ -128,6 +128,32 @@ class DefaultTests(_CliTestCase):
         self.assertEqual(args.threshold_db, _field_default(PostOptions, "threshold_db"))
 
 
+class StrictParsingTests(_CliTestCase):
+    def test_an_abbreviated_option_is_refused(self):
+        for argv in (("trim", "a.wav", "--code", "flac"), ("record", "--dur", "3"), ("--js", "status"),
+                     ("status", "--js")):
+            with self.subTest(argv=argv), self.assertRaisesRegex(UsageError, "unrecognized arguments"):
+                self.parse(*argv)
+
+    def test_an_option_given_twice_is_refused(self):
+        for argv in (("trim", "a.wav", "--codec", "wav", "--codec", "flac"),
+                     ("trim", "a.wav", "-o", "x.flac", "--output=y.flac"),
+                     ("record", "--sink", "a", "--sink", "b"),
+                     ("trim", "a.wav", "--split", "--split"),
+                     ("record", "--no-listen", "--no-listen"),
+                     ("status", "--json", "--json")):
+            with self.subTest(argv=argv), self.assertRaisesRegex(UsageError, "given more than once"):
+                self.parse(*argv)
+
+    def test_repeatable_options_and_the_program_of_run_are_left_alone(self):
+        self.assertEqual(self.parse("trim", "a.wav", "-vv", "-v").verbose, 3)
+        options = self.parse("record", "--app", "a", "--app", "b").run_options
+        self.assertEqual(options.tap.selectors, ("a", "b"))
+        self.assertTrue(self.parse("--json", "status", "--json").json)
+        args = self.parse("run", "--codec", "wav", "--", "play", "--codec", "x", "--codec", "y")
+        self.assertEqual(args.run_options.post.codec, "wav")
+
+
 class TargetModeTests(_CliTestCase):
     def test_monitor_is_the_default_target(self):
         for command in ("record", "start", "toggle"):

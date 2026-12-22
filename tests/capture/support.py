@@ -122,6 +122,14 @@ class Tools:
     def record_argv(self):
         return self.json("ffmpeg.record.json")
 
+    def recording(self) -> bool:
+        """The mock recorder has delivered its frames and its producer, if any, is streaming."""
+        argv = self.record_argv()
+        if argv is None or self.json("ffmpeg.ready.json") is None:
+            return False
+        return "pipe:0" not in argv or any(
+            self.json(name + ".state.json") for name in ("parec", "pw-record"))
+
     def signals(self):
         return self.jsonl("ffmpeg.signals.jsonl")
 

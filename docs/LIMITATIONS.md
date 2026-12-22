@@ -160,8 +160,8 @@ Silence is every channel below the threshold (`--threshold`, −80 dBFS by defau
   E-AC-3 end at 5.1, FLAC at eight channels. A layout the chosen codec cannot hold is refused
   with the list of lossless codecs that can; it is never remixed to fit. The table is in the
   README.
-- `afd` writes its own manifest and no tags: titles, cover art and other metadata of the
-  source are not part of the audio the server plays.
+- `afd` writes its own manifest and the tags given with `--tag`, no others: titles, cover art
+  and other metadata of the source are not part of the audio the server plays.
 
 ## Real time
 

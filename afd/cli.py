@@ -40,7 +40,28 @@ from .runner import (
 )
 
 
+def _once(action: Any) -> Any:
+    """`action`, refusing an option that is given again: the earlier value would be lost silently."""
+    class Once(action):
+        given = False
+
+        def __call__(self, parser, namespace, values, option_string=None):
+            if self.option_strings and self.given:
+                raise argparse.ArgumentError(self, "given more than once")
+            self.given = True
+            super().__call__(parser, namespace, values, option_string)
+
+    return Once
+
+
 class _Parser(argparse.ArgumentParser):
+    """Options are spelled in full and, unless they are repeatable, given once. Parses once."""
+
+    def __init__(self, **options: Any) -> None:
+        super().__init__(allow_abbrev=False, **options)
+        for name in (None, "store", "store_true", "store_false"):
+            self.register("action", name, _once(self._registry_get("action", name)))
+
     def error(self, message: str) -> None:
         raise UsageError(message)
 

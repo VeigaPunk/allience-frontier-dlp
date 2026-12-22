@@ -3,7 +3,9 @@
 #   ./install.sh                              install to ~/.local/bin/afd
 #   PREFIX=/usr/local ./install.sh            install to /usr/local/bin/afd
 #   PREFIX=/opt/afd BINDIR=~/bin ./install.sh install a launcher elsewhere
-#   ./install.sh --uninstall                  remove the launcher and package copy
+#   ./install.sh --dry-run                    show what an install would change
+#   ./install.sh --uninstall [--dry-run]      remove the launcher and package copy
+#   ./install.sh --check                      verify an installation is up to date
 #
 # The afd package is copied to PREFIX/lib/afd/afd. The generated launcher gives
 # that directory precedence over any checkout, exports it as PYTHONPATH and
@@ -26,10 +28,12 @@ readonly marker_name=.afd-package-copy
 
 die() { printf '%s: %s\n' "$prog" "$*" >&2; exit 1; }
 warn() { printf '%s: %s\n' "$prog" "$*" >&2; }
+usage_error() { printf '%s: %s\n' "$prog" "$*" >&2; exit 2; }
 
 usage() {
   cat <<'EOF'
-Usage: ./install.sh [--uninstall]
+Usage: ./install.sh [--uninstall] [--dry-run]
+       ./install.sh --check
 
 Install afd into PREFIX (default: ~/.local):
   PREFIX/lib/afd/afd   package copy
@@ -41,18 +45,36 @@ Environment:
 
 --uninstall removes only files this script installed and leaves the
 configuration directory in place. No desktop or keybinding changes are made.
+--dry-run reports what would change without changing anything.
+--check reports whether the installation matches this checkout.
 EOF
 }
 
 uninstall=0
+dry_run=0
+check=0
 while (($#)); do
   case $1 in
-    -u | --uninstall) uninstall=1 ;;
+    -u | --uninstall)
+      if ((uninstall)); then usage_error "option given twice: $1"; fi
+      uninstall=1
+      ;;
+    --dry-run)
+      if ((dry_run)); then usage_error "option given twice: $1"; fi
+      dry_run=1
+      ;;
+    --check)
+      if ((check)); then usage_error "option given twice: $1"; fi
+      check=1
+      ;;
     -h | --help) usage; exit 0 ;;
-    *) printf '%s: unknown argument: %s\n' "$prog" "$1" >&2; exit 2 ;;
+    *) usage_error "unknown argument: $1" ;;
   esac
   shift
 done
+if ((check && (dry_run || uninstall))); then
+  usage_error "--check cannot be combined with --dry-run or --uninstall"
+fi
 
 prefix=${PREFIX:-$HOME/.local}
 [[ $prefix == /* ]] || die "PREFIX must be an absolute path: $prefix"
@@ -77,12 +99,73 @@ is_our_package() {
     grep -qxF -- "$package_marker" "$marker"
 }
 
+launcher_text() {
+  local libdir_repr
+  libdir_repr=$(python3 -B -c 'import sys; print(repr(sys.argv[1]))' "$libdir")
+  cat <<EOF
+#!/usr/bin/env python3
+$launcher_marker
+import os
+import sys
+
+_LIB = $libdir_repr
+if not os.path.isdir(os.path.join(_LIB, "afd")):
+    print(f"afd: package copy is missing ({_LIB}); reinstall with install.sh", file=sys.stderr)
+    raise SystemExit(1)
+
+sys.path.insert(0, _LIB)
+_old = os.environ.get("PYTHONPATH", "")
+os.environ["PYTHONPATH"] = _LIB + (os.pathsep + _old if _old else "")
+os.environ.setdefault("PYTHONSAFEPATH", "1")
+
+from afd.cli import main
+
+raise SystemExit(main())
+EOF
+}
+
+package_is_current() {
+  diff -r -x __pycache__ -x '*.py[co]' -- "$here/afd" "$libdir/afd" >/dev/null 2>&1
+}
+
+if ((check)); then
+  rc=0
+  if [[ ! -e $target && ! -L $target ]]; then
+    printf 'not installed: %s\n' "$target"
+    rc=1
+  elif ! is_our_launcher "$target"; then
+    printf 'not installed by afd: %s\n' "$target"
+    rc=1
+  elif [[ ! -x $target ]] || ! launcher_text | cmp -s - "$target"; then
+    printf 'outdated: %s\n' "$target"
+    rc=1
+  fi
+  if [[ ! -e $libdir && ! -L $libdir ]]; then
+    printf 'not installed: %s\n' "$libdir"
+    rc=1
+  elif ! is_our_package; then
+    printf 'not installed by afd: %s\n' "$libdir"
+    rc=1
+  elif ! package_is_current; then
+    printf 'outdated: %s\n' "$libdir"
+    rc=1
+  fi
+  if ((rc == 0)); then
+    printf 'up to date: %s\n' "$target"
+  fi
+  exit "$rc"
+fi
+
 if ((uninstall)); then
   rc=0
   if [[ -e $target || -L $target ]]; then
     if is_our_launcher "$target"; then
-      rm -f -- "$target"
-      printf 'removed %s\n' "$target"
+      if ((dry_run)); then
+        printf 'would remove %s\n' "$target"
+      else
+        rm -f -- "$target"
+        printf 'removed %s\n' "$target"
+      fi
     else
       warn "not removing $target: it is not an afd launcher"
       rc=1
@@ -92,8 +175,12 @@ if ((uninstall)); then
   fi
   if [[ -e $libdir || -L $libdir ]]; then
     if is_our_package; then
-      rm -rf -- "$libdir"
-      printf 'removed %s\n' "$libdir"
+      if ((dry_run)); then
+        printf 'would remove %s\n' "$libdir"
+      else
+        rm -rf -- "$libdir"
+        printf 'removed %s\n' "$libdir"
+      fi
     else
       warn "not removing $libdir: it is not an afd package copy"
       rc=1
@@ -109,7 +196,7 @@ fi
 [[ -f $here/afd/cli.py ]] || die "not an afd source checkout: missing $here/afd/cli.py"
 
 command -v python3 >/dev/null 2>&1 || die "python3 is required (3.9 or newer)"
-python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' ||
+python3 -B -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' ||
   die "python3 3.9 or newer is required (found $(python3 -V 2>&1))"
 
 missing=()
@@ -136,6 +223,20 @@ if [[ -e $target || -L $target ]] && ! is_our_launcher "$target"; then
 fi
 if [[ -e $libdir || -L $libdir ]] && ! is_our_package; then
   die "refusing to replace $libdir: it is not an afd package copy"
+fi
+
+if ((dry_run)); then
+  if [[ -e $target || -L $target ]]; then
+    printf 'would replace %s\n' "$target"
+  else
+    printf 'would install %s\n' "$target"
+  fi
+  if [[ -e $libdir || -L $libdir ]]; then
+    printf 'would replace %s\n' "$libdir"
+  else
+    printf 'would install %s\n' "$libdir"
+  fi
+  exit 0
 fi
 
 stage=
@@ -171,28 +272,8 @@ find "$stage/afd" -type f -exec chmod 644 {} +
 printf '%s\n' "$package_marker" >"$stage/$marker_name"
 chmod 644 -- "$stage/$marker_name"
 
-libdir_repr=$(python3 -c 'import sys; print(repr(sys.argv[1]))' "$libdir")
 tmp_launcher=$(mktemp -- "$bindir/.afd-launcher.XXXXXX")
-cat >"$tmp_launcher" <<EOF
-#!/usr/bin/env python3
-$launcher_marker
-import os
-import sys
-
-_LIB = $libdir_repr
-if not os.path.isdir(os.path.join(_LIB, "afd")):
-    print(f"afd: package copy is missing ({_LIB}); reinstall with install.sh", file=sys.stderr)
-    raise SystemExit(1)
-
-sys.path.insert(0, _LIB)
-_old = os.environ.get("PYTHONPATH", "")
-os.environ["PYTHONPATH"] = _LIB + (os.pathsep + _old if _old else "")
-os.environ.setdefault("PYTHONSAFEPATH", "1")
-
-from afd.cli import main
-
-raise SystemExit(main())
-EOF
+launcher_text >"$tmp_launcher"
 chmod 755 "$tmp_launcher"
 
 if [[ -e $libdir || -L $libdir ]]; then

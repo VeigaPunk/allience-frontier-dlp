@@ -17,8 +17,11 @@ def _state_path(name):
 
 
 def _write(name, value):
-    with open(_state_path(name), "w", encoding="utf-8") as handle:
+    # Renamed into place: a test polls for these files and must never read half of one.
+    path = _state_path(name)
+    with open(path + ".tmp", "w", encoding="utf-8") as handle:
         json.dump(value, handle)
+    os.replace(path + ".tmp", path)
 
 
 def _emit(text):
@@ -49,9 +52,9 @@ def main():
             raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, on_signal)
-    _write(kind + ".state.json", "running")
     for line in _lines("MOCK_PRODUCER_LINES"):
         _emit(line)
+    _write(kind + ".state.json", "running")
     deadline = None
     if mode in ("die", "end"):
         deadline = time.monotonic() + float(os.environ.get("MOCK_PRODUCER_DELAY", "0.1"))
