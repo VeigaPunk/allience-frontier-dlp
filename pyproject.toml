@@ -3,9 +3,10 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "afd"
+name = "allience-frontier-dlp"
 dynamic = ["version"]
 description = "Record lossless audio from a PipeWire or PulseAudio output"
+readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -29,3 +30,6 @@ namespaces = false
 
 [tool.setuptools.dynamic]
 version = { attr = "afd.__version__" }
+
+[project.urls]
+Repository = "https://github.com/VeigaPunk/allience-frontier-dlp"
