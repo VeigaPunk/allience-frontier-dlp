@@ -568,6 +568,11 @@ individual packages run on your own server, on null sinks they load themselves.
 | `tools/frontier.py` | Measures a change against a revision: keep it when an axis improves and none gets worse. |
 | `integrations/` | Hotkey snippets. |
 
+## Releasing
+
+The `release` workflow publishes to PyPI and GitHub Releases, as a dry run unless told otherwise.
+See [docs/RELEASING.md](docs/RELEASING.md).
+
 ## Agent skill
 
 The OMP/Agent Skills package for `afd` lives in [`skill/afd/SKILL.md`](skill/afd/SKILL.md).

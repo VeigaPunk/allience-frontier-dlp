@@ -1,0 +1,106 @@
+# Publish afd to PyPI and GitHub Releases. A run is a dry run unless both boxes are ticked:
+# it builds the packages, checks them and installs the wheel, and sends nothing.
+# One-time setup: docs/RELEASING.md.
+name: release
+
+"on":
+  workflow_dispatch:
+    inputs:
+      execute:
+        description: "Publish for real (a dry run otherwise)"
+        type: boolean
+        default: false
+      "yes":
+        description: "Yes, I mean it: a version on PyPI can never be replaced"
+        type: boolean
+        default: false
+  pull_request:
+    paths: [pyproject.toml, "afd/**", .github/workflows/release.yml]
+
+permissions:
+  contents: read
+
+concurrency: release-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+      - name: Both boxes or none
+        if: inputs.execute != inputs.yes
+        run: echo "::error::A live run needs both execute and yes."; exit 2
+      - name: Read the version
+        id: version
+        run: echo "version=$(python -c 'import afd; print(afd.__version__)')" >>"$GITHUB_OUTPUT"
+      - name: Only a new version on main goes live
+        if: inputs.execute
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::Run this from main."; exit 2; }
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::v$VERSION is already released. Raise __version__ in afd/__init__.py."
+            exit 1
+          fi
+      - name: Build and check
+        run: |
+          python -m pip install build twine
+          python -m build
+          python -m twine check --strict dist/*
+      - name: Install the wheel and run it
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install dist/*.whl
+          cd "$RUNNER_TEMP" && venv/bin/afd --version && venv/bin/afd --help >/dev/null
+      - name: Summary
+        env:
+          LIVE: ${{ inputs.execute && 'publishing' || 'dry run, nothing sent' }}
+        run: |
+          { echo "### ${{ steps.version.outputs.version }}: $LIVE"
+            echo '```'; (cd dist && sha256sum ./*); echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  pypi:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.execute && inputs.yes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      id-token: write   # trusted publishing: no PyPI token is stored anywhere
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  github:
+    needs: [build, pypi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.build.outputs.version }}
+        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "afd $TAG" --generate-notes
